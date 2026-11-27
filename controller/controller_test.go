@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"regexp"
 	"testing"
+	"time"
 
 	log "github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
@@ -238,6 +240,44 @@ func (c *mockConfig) Delete() error {
 
 var defaultOptions = &Options{
 	AccountFilter: config.DefaultFilter,
+}
+
+func TestControllerUsesClusterAliasFilter(t *testing.T) {
+	options := &Options{AccountFilter: config.DefaultFilter, ClusterAliasFilter: regexp.MustCompile(`^nebius-poc-2$`)}
+	controller := New(defaultLogger, nil, nil, MockChannelSource(false, false), options)
+	clusters := []*api.Cluster{
+		{ID: "one", Alias: "nebius-poc-1", InfrastructureAccount: "aws:416911024584", LifecycleStatus: statusReady, Channel: "dev", Status: mockStatus},
+		{ID: "two", Alias: "nebius-poc-2", InfrastructureAccount: "aws:416911024584", LifecycleStatus: statusReady, Channel: "dev", Status: mockStatus},
+	}
+	controller.clusterList.UpdateAvailable(MockChannelSource(false, false), clusters)
+	require.Equal(t, []string{"two"}, allClusterIDs(controller.clusterList))
+}
+
+func TestControllerUsesAliasFilterAndRestartAfter(t *testing.T) {
+	options := &Options{
+		AccountFilter:         config.DefaultFilter,
+		ClusterAliasFilter:    regexp.MustCompile(`^matching$`),
+		RestartOnChangesAfter: 10 * time.Minute,
+	}
+	controller := New(defaultLogger, nil, nil, MockChannelSource(false, false), options)
+	now := time.Now()
+	controller.clusterList.now = func() time.Time { return now }
+	cluster := &api.Cluster{ID: "one", Alias: "matching", InfrastructureAccount: "aws:416911024584", LifecycleStatus: statusReady, Channel: "dev", Status: mockStatus}
+	ignored := &api.Cluster{ID: "two", Alias: "other", InfrastructureAccount: "aws:416911024584", LifecycleStatus: statusReady, Channel: "dev", Status: mockStatus}
+	controller.clusterList.UpdateAvailable(MockChannelSource(false, false), []*api.Cluster{cluster, ignored})
+
+	restart := updatestrategy.NewRestartSignal()
+	next := controller.clusterList.SelectNext(dummyCancelFunc, restart)
+	require.NotNil(t, next)
+	require.Equal(t, "one", next.Cluster.ID)
+	require.Nil(t, controller.clusterList.SelectNext(dummyCancelFunc, nil))
+
+	updated := *cluster
+	updated.ConfigItems = map[string]string{"foo": "bar"}
+	now = now.Add(10 * time.Minute)
+	controller.clusterList.UpdateAvailable(MockChannelSource(false, false), []*api.Cluster{&updated, ignored})
+	ctx := updatestrategy.WithRestartSignal(context.Background(), restart)
+	require.ErrorIs(t, updatestrategy.CheckRestart(ctx), updatestrategy.ErrUpdateRestarted)
 }
 
 func TestProcessCluster(t *testing.T) {
