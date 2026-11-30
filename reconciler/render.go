@@ -247,6 +247,10 @@ func (c RenderConfig) Release(spec *ClusterSpec) *unstructured.Unstructured {
 		"interval":        releaseInterval,
 		"releaseName":     spec.DeliveryRelease,
 		"targetNamespace": spec.DeliveryTargetNamespace,
+		// Helm keeps its release record in the storage namespace, which defaults to the
+		// namespace of the HelmRelease. That is the namespace of this reconciler on the
+		// host cluster and does not exist on the target cluster ("namespaces not found").
+		"storageNamespace": spec.DeliveryTargetNamespace,
 		"chart": map[string]interface{}{
 			"spec": map[string]interface{}{
 				"chart":   spec.DeliveryChart,

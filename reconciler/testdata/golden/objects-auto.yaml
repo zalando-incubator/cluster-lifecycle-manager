@@ -122,6 +122,7 @@ spec:
     secretRef:
       name: kubeconfig-poc3
   releaseName: stackset
+  storageNamespace: example
   targetNamespace: example
   values:
     args:
