@@ -51,10 +51,15 @@ func (r *httpRegistry) ListClusters(filter Filter) ([]*api.Cluster, error) {
 		return nil, err
 	}
 
-	resp, err := r.apiClient.Clusters.ListClusters(
-		clusters.NewListClustersParams(),
-		authInfo,
-	)
+	params := clusters.NewListClustersParams()
+	// The registry can filter by a single provider. Without it every cluster of
+	// every provider is downloaded and decoded just to be dropped here, which
+	// costs about 90 MiB for the 340 clusters of the test registry.
+	if len(filter.Providers) == 1 {
+		params = params.WithProvider(aws.String(filter.Providers[0]))
+	}
+
+	resp, err := r.apiClient.Clusters.ListClusters(params, authInfo)
 	if err != nil {
 		return nil, err
 	}
