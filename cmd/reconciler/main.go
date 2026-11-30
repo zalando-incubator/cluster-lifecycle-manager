@@ -47,6 +47,7 @@ func main() {
 		// resources never touches the data of the status ConfigMap.
 		StatusClient: reconciler.NewClient(dyn, cfg.Name+"-status"),
 		Config:       cfg.Render,
+		Channels:     reconciler.NewHTTPChannelReader(),
 		DryRun:       cfg.DryRun,
 		StuckAfter:   cfg.StuckAfter,
 	}

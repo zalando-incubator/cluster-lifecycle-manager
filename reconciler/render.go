@@ -63,6 +63,18 @@ type RenderConfig struct {
 	CredentialsSetRunnerKey  string
 	CredentialsSetClusterKey string
 
+	// The channel: a git repository whose branches are the channels. A cluster
+	// follows the branch named in its registry entry. The module and the
+	// charts come from there unless the entry says otherwise.
+	ChannelRepoURL    string
+	ChannelRepoSecret string // optional Secret with the credentials to read the repository
+	// ChannelBootstrap is the release of a channel that creates the namespace
+	// for the Helm release records. Every other release depends on it.
+	ChannelBootstrap string
+	// HelmRecordsNamespace is the namespace on the target cluster where Helm
+	// keeps the records of all releases.
+	HelmRecordsNamespace string
+
 	// OCIPullSecret is the optional name of a Secret with registry credentials
 	// for the module repository.
 	OCIPullSecret string
@@ -80,6 +92,7 @@ type RenderConfig struct {
 // Names of the resources of one cluster.
 type names struct {
 	provisionSource string // OCIRepository
+	channelSource   string // GitRepository, shared by all clusters of a channel
 	terraform       string
 	outputs         string // Secret written by tofu-controller
 	kubeconfig      string // Secret
@@ -91,6 +104,7 @@ type names struct {
 func resourceNames(spec *ClusterSpec) names {
 	return names{
 		provisionSource: "provision-" + spec.Alias,
+		channelSource:   "channel-" + spec.ChannelName,
 		terraform:       "cluster-" + spec.Alias,
 		outputs:         "tfout-" + spec.Alias,
 		kubeconfig:      "kubeconfig-" + spec.Alias,
@@ -107,7 +121,13 @@ func (c RenderConfig) validateNames(spec *ClusterSpec) error {
 		return fmt.Errorf("cluster alias %q is not usable as a label value: %v", spec.Alias, errs)
 	}
 	n := resourceNames(spec)
-	for _, name := range []string{n.provisionSource, n.terraform, n.outputs, n.kubeconfig, n.deliverySource, n.release, n.status} {
+	list := []string{n.provisionSource, n.terraform, n.outputs, n.kubeconfig, n.status}
+	if spec.ChannelReleases() {
+		list = append(list, n.channelSource)
+	} else {
+		list = append(list, n.deliverySource, n.release)
+	}
+	for _, name := range list {
 		if errs := validation.IsDNS1123Subdomain(name); len(errs) > 0 {
 			return fmt.Errorf("cluster %s: derived resource name %q is invalid: %v", spec.Alias, name, errs)
 		}
@@ -167,13 +187,9 @@ func (c RenderConfig) Terraform(spec *ClusterSpec) *unstructured.Unstructured {
 		"path":     spec.ProvisionModulePath,
 		// Deleting the resource must never destroy the cluster.
 		"destroyResourcesOnDeletion": false,
-		"sourceRef": map[string]interface{}{
-			"kind":      "OCIRepository",
-			"name":      n.provisionSource,
-			"namespace": c.Namespace,
-		},
-		"serviceAccountName": c.RunnerServiceAccount,
-		"vars":               spec.TerraformVars(),
+		"sourceRef":                  c.moduleSourceRef(spec),
+		"serviceAccountName":         c.RunnerServiceAccount,
+		"vars":                       spec.TerraformVars(),
 		"writeOutputsToSecret": map[string]interface{}{
 			"name": n.outputs,
 			"outputs": []interface{}{
@@ -320,4 +336,97 @@ func (c RenderConfig) ClusterTokenFor(spec *ClusterSpec) SecretRef {
 		return SecretRef{Namespace: c.Namespace, Name: c.credentialsSetSecretName(spec), Key: c.CredentialsSetClusterKey}
 	}
 	return c.ClusterToken
+}
+
+// moduleSourceRef points the Terraform resource to the channel or to the
+// OCI repository of the module.
+func (c RenderConfig) moduleSourceRef(spec *ClusterSpec) map[string]interface{} {
+	n := resourceNames(spec)
+	if spec.ChannelModule() {
+		return map[string]interface{}{"kind": "GitRepository", "name": n.channelSource, "namespace": c.Namespace}
+	}
+	return map[string]interface{}{"kind": "OCIRepository", "name": n.provisionSource, "namespace": c.Namespace}
+}
+
+// ChannelSource renders the GitRepository of the channel of a cluster. It is
+// shared by all clusters of the channel, so it carries the channel instead of
+// the cluster as a label.
+func (c RenderConfig) ChannelSource(spec *ClusterSpec) *unstructured.Unstructured {
+	o := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "source.toolkit.fluxcd.io/v1",
+		"kind":       "GitRepository",
+		"metadata": map[string]interface{}{
+			"name":      resourceNames(spec).channelSource,
+			"namespace": c.Namespace,
+			"labels": map[string]interface{}{
+				labelManagedBy:      c.Name,
+				c.Name + "/channel": spec.ChannelName,
+			},
+		},
+	}}
+	s := map[string]interface{}{
+		"interval": sourceInterval,
+		"url":      c.ChannelRepoURL,
+		"ref":      map[string]interface{}{"branch": spec.ChannelName},
+	}
+	if c.ChannelRepoSecret != "" {
+		s["secretRef"] = map[string]interface{}{"name": c.ChannelRepoSecret}
+	}
+	o.Object["spec"] = s
+	return o
+}
+
+// ChannelReleases renders one HelmRelease per release of the channel. The
+// charts are directories of the channel; the Helm records of all releases are
+// kept in one namespace of the target cluster, which the bootstrap release
+// creates, so every other release depends on it.
+func (c RenderConfig) ChannelReleases(spec *ClusterSpec, ch *Channel) []*unstructured.Unstructured {
+	n := resourceNames(spec)
+	var out []*unstructured.Unstructured
+	for _, rel := range ch.Releases {
+		o := c.object("helm.toolkit.fluxcd.io/v2", "HelmRelease", releaseObjectName(rel.Name, spec), spec)
+		s := map[string]interface{}{
+			"interval":    releaseInterval,
+			"releaseName": rel.Name,
+			"chart": map[string]interface{}{
+				"spec": map[string]interface{}{
+					"chart": "./" + rel.Name,
+					"sourceRef": map[string]interface{}{
+						"kind":      "GitRepository",
+						"name":      n.channelSource,
+						"namespace": c.Namespace,
+					},
+				},
+			},
+			"kubeConfig": map[string]interface{}{
+				"secretRef": map[string]interface{}{"name": n.kubeconfig},
+			},
+			"storageNamespace": c.HelmRecordsNamespace,
+			"install":          map[string]interface{}{"createNamespace": true},
+		}
+		if rel.Name == c.ChannelBootstrap {
+			s["targetNamespace"] = c.HelmRecordsNamespace
+		} else {
+			s["targetNamespace"] = rel.Namespace
+			deps := []string{c.ChannelBootstrap}
+			for _, d := range rel.DependsOn {
+				if d != c.ChannelBootstrap {
+					deps = append(deps, d)
+				}
+			}
+			list := make([]interface{}, 0, len(deps))
+			for _, d := range deps {
+				list = append(list, map[string]interface{}{"name": releaseObjectName(d, spec)})
+			}
+			s["dependsOn"] = list
+		}
+		o.Object["spec"] = s
+		out = append(out, o)
+	}
+	return out
+}
+
+// releaseObjectName is the name of the HelmRelease of a channel release.
+func releaseObjectName(release string, spec *ClusterSpec) string {
+	return release + "-" + spec.Alias
 }

@@ -51,7 +51,10 @@ type Reconciler struct {
 	// resources are applied. Defaults to Client.
 	StatusClient Client
 	Config       RenderConfig
-	DryRun       bool
+	// Channels reads the channel of a cluster. Needed for clusters that take
+	// their releases from the channel.
+	Channels ChannelReader
+	DryRun   bool
 	// Diffs receives the diffs of a dry run. Defaults to standard output,
 	// while the log goes to standard error.
 	Diffs io.Writer
@@ -121,7 +124,11 @@ func (r *Reconciler) reconcileResources(ctx context.Context, spec *ClusterSpec) 
 	n := resourceNames(spec)
 	res := &Result{Cluster: spec.Alias, Stage: StageProvisioning}
 
-	if err := r.apply(ctx, res, r.Config.ProvisionSource(spec), r.Config.Terraform(spec), r.Config.Status(spec)); err != nil {
+	source := r.Config.ProvisionSource(spec)
+	if spec.ChannelModule() {
+		source = r.Config.ChannelSource(spec)
+	}
+	if err := r.apply(ctx, res, source, r.Config.Terraform(spec), r.Config.Status(spec)); err != nil {
 		return res, err
 	}
 
@@ -159,6 +166,31 @@ func (r *Reconciler) reconcileResources(ctx context.Context, spec *ClusterSpec) 
 	}
 	if err := r.apply(ctx, res, r.Config.Kubeconfig(spec, kubeconfig)); err != nil {
 		return res, err
+	}
+
+	if spec.ChannelReleases() {
+		// The channel source also feeds the releases; it exists already if the module comes from the channel.
+		if !spec.ChannelModule() {
+			if err := r.apply(ctx, res, r.Config.ChannelSource(spec)); err != nil {
+				return res, err
+			}
+		}
+		ch, waiting, err := r.readChannel(ctx, spec)
+		if err != nil {
+			return res, err
+		}
+		if ch == nil {
+			res.Waiting = waiting
+			return res, nil
+		}
+		releases := r.Config.ChannelReleases(spec, ch)
+		objs := make([]*unstructured.Unstructured, len(releases))
+		copy(objs, releases)
+		if err := r.apply(ctx, res, objs...); err != nil {
+			return res, err
+		}
+		res.Stage = StageDelivering
+		return res, nil
 	}
 
 	if err := r.apply(ctx, res, r.Config.DeliverySource(spec), r.Config.Release(spec)); err != nil {

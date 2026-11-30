@@ -50,6 +50,7 @@ var (
 	gvrConfigMap      = schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
 	gvrEvent          = schema.GroupVersionResource{Version: "v1", Resource: "events"}
 	gvrOCIRepository  = schema.GroupVersionResource{Group: "source.toolkit.fluxcd.io", Version: "v1", Resource: "ocirepositories"}
+	gvrGitRepository  = schema.GroupVersionResource{Group: "source.toolkit.fluxcd.io", Version: "v1", Resource: "gitrepositories"}
 	gvrHelmRepository = schema.GroupVersionResource{Group: "source.toolkit.fluxcd.io", Version: "v1", Resource: "helmrepositories"}
 	gvrHelmRelease    = schema.GroupVersionResource{Group: "helm.toolkit.fluxcd.io", Version: "v2", Resource: "helmreleases"}
 	gvrTerraform      = schema.GroupVersionResource{Group: "infra.contrib.fluxcd.io", Version: "v1alpha2", Resource: "terraforms"}
@@ -66,6 +67,8 @@ func gvrFor(obj *unstructured.Unstructured) (schema.GroupVersionResource, error)
 		return gvrEvent, nil
 	case "source.toolkit.fluxcd.io/v1/OCIRepository":
 		return gvrOCIRepository, nil
+	case "source.toolkit.fluxcd.io/v1/GitRepository":
+		return gvrGitRepository, nil
 	case "source.toolkit.fluxcd.io/v1/HelmRepository":
 		return gvrHelmRepository, nil
 	case "helm.toolkit.fluxcd.io/v2/HelmRelease":

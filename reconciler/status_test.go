@@ -33,6 +33,11 @@ func objWith(kind string, conds ...cond) *unstructured.Unstructured {
 func tfObj(conds ...cond) *unstructured.Unstructured { return objWith("Terraform", conds...) }
 func hrObj(conds ...cond) *unstructured.Unstructured { return objWith("HelmRelease", conds...) }
 
+// hrs is the list of HelmReleases of a cluster with one release.
+func hrs(conds ...cond) []*unstructured.Unstructured {
+	return []*unstructured.Unstructured{hrObj(conds...)}
+}
+
 // The conditions of the live noop-smoke-test object (25 Nov), apply succeeded.
 var smokeTest = []cond{
 	{"Reconciling", "True", "Progressing", "Fulfilling prerequisites", time.Minute},
@@ -91,20 +96,20 @@ func TestDerive(t *testing.T) {
 			cond{"Ready", "Unknown", "Progressing", "", time.Minute})},
 			PhaseApplying, "TerraformPlannedWithChanges", "Applying"},
 
-		{"delivering", StatusInput{Terraform: tfObj(smokeTest...), OutputsReady: true, HelmRelease: hrObj(
+		{"delivering", StatusInput{Terraform: tfObj(smokeTest...), OutputsReady: true, HelmReleases: hrs(
 			cond{"Ready", "Unknown", "Progressing", "Reconciliation in progress", time.Minute})},
 			PhaseDelivering, "Progressing", "Delivering"},
-		{"delivering, stuck", StatusInput{Terraform: tfObj(smokeTest...), OutputsReady: true, HelmRelease: hrObj(
+		{"delivering, stuck", StatusInput{Terraform: tfObj(smokeTest...), OutputsReady: true, HelmReleases: hrs(
 			cond{"Ready", "Unknown", "Progressing", "Reconciliation in progress", time.Hour})},
 			PhaseDelivering, ReasonNoProgress, "Delivering"},
-		{"ready", StatusInput{Terraform: tfObj(smokeTest...), OutputsReady: true, HelmRelease: hrObj(
+		{"ready", StatusInput{Terraform: tfObj(smokeTest...), OutputsReady: true, HelmReleases: hrs(
 			cond{"Ready", "True", "InstallSucceeded", "Helm install succeeded", time.Minute},
 			cond{"Released", "True", "InstallSucceeded", "Helm install succeeded", time.Minute})},
 			PhaseReady, "InstallSucceeded", "Ready"},
-		{"install failed", StatusInput{Terraform: tfObj(smokeTest...), OutputsReady: true, HelmRelease: hrObj(
+		{"install failed", StatusInput{Terraform: tfObj(smokeTest...), OutputsReady: true, HelmReleases: hrs(
 			cond{"Ready", "False", "InstallFailed", "chart not found", time.Minute})},
 			PhaseFailed, "InstallFailed", "Failed(InstallFailed)"},
-		{"helm release stalled", StatusInput{Terraform: tfObj(smokeTest...), OutputsReady: true, HelmRelease: hrObj(
+		{"helm release stalled", StatusInput{Terraform: tfObj(smokeTest...), OutputsReady: true, HelmReleases: hrs(
 			cond{"Stalled", "True", "InstallFailed", "retries exhausted", time.Minute})},
 			PhaseFailed, "InstallFailed", "Failed(InstallFailed)"},
 	} {
@@ -417,4 +422,49 @@ func TestReportStatusSurvivesAnEventFailure(t *testing.T) {
 	_, err = r.Reconcile(context.Background(), testSpec(t, nil))
 	require.NoError(t, err)
 	require.Len(t, events(m), 1)
+}
+
+func namedHR(name string, conds ...cond) *unstructured.Unstructured {
+	o := hrObj(conds...)
+	o.SetName(name)
+	return o
+}
+
+var (
+	hrReady   = cond{"Ready", "True", "InstallSucceeded", "Helm install succeeded", time.Minute}
+	hrWaiting = cond{"Ready", "Unknown", "Progressing", "Running install", time.Minute}
+	hrDepWait = cond{"Ready", "False", "DependencyNotReady", "dependency is not ready", time.Minute}
+	hrFailed  = cond{"Ready", "False", "InstallFailed", "boom", time.Minute}
+)
+
+func TestDeriveSeveralReleases(t *testing.T) {
+	now := statusNow
+	base := func(releases ...*unstructured.Unstructured) StatusInput {
+		return StatusInput{Terraform: tfObj(smokeTest...), OutputsReady: true, HelmReleases: releases, ExpectedReleases: 3, Now: now}
+	}
+	cases := []struct {
+		name    string
+		in      StatusInput
+		phase   Phase
+		reason  string
+		message string
+	}{
+		{"none created", StatusInput{Terraform: tfObj(smokeTest...), OutputsReady: true, ExpectedReleases: 3, Now: now}, PhaseInfraReady, "TerraformAppliedSucceed", "infrastructure is ready, the delivery is not created yet"},
+		{"all ready", base(namedHR("a", hrReady), namedHR("b", hrReady), namedHR("c", hrReady)), PhaseReady, "", "3 of 3 releases are ready"},
+		{"one created", base(namedHR("a", hrWaiting)), PhaseDelivering, "", "0 of 3 releases are ready"},
+		{"waiting for a dependency is not a failure",
+			base(namedHR("a", hrReady), namedHR("b", hrWaiting), namedHR("c", hrDepWait)), PhaseDelivering, "", "1 of 3 releases are ready"},
+		{"a failed release fails the cluster",
+			base(namedHR("a", hrReady), namedHR("b", hrFailed), namedHR("c", hrDepWait)), PhaseFailed, "InstallFailed", "b: boom"},
+		{"ready ones are not enough if some do not exist yet",
+			base(namedHR("a", hrReady), namedHR("b", hrReady)), PhaseDelivering, "", "2 of 3 releases are ready"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := Derive(tc.in)
+			require.Equal(t, tc.phase, got.Phase)
+			require.Equal(t, tc.reason, got.Reason)
+			require.Equal(t, tc.message, got.Message)
+		})
+	}
 }

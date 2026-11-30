@@ -88,8 +88,7 @@ func TestParseSpec(t *testing.T) {
 	require.Error(t, err)
 	// all problems are reported at once
 	for _, want := range []string{
-		`missing required config item "provision_module_repo"`,
-		`missing required config item "delivery_chart"`,
+		`missing config item "provision_module_path"`,
 		`config item "provision_vars"`,
 	} {
 		require.Contains(t, err.Error(), want)

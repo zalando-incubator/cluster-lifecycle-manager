@@ -47,9 +47,13 @@ func (s Status) String() string {
 
 // StatusInput is what the phase is derived from.
 type StatusInput struct {
-	// Terraform and HelmRelease are nil if the object does not exist.
-	Terraform   *unstructured.Unstructured
-	HelmRelease *unstructured.Unstructured
+	// Terraform is nil if the object does not exist.
+	Terraform *unstructured.Unstructured
+	// HelmReleases are the HelmReleases of the cluster that exist.
+	HelmReleases []*unstructured.Unstructured
+	// ExpectedReleases is how many HelmReleases the cluster should have. Zero
+	// means as many as exist.
+	ExpectedReleases int
 	// ProvisionSource is the OCIRepository of the infrastructure module, nil
 	// if it does not exist.
 	ProvisionSource *unstructured.Unstructured
@@ -161,21 +165,88 @@ func Derive(in StatusInput) Status {
 	}
 
 	// The infrastructure exists. What is left is the delivery.
-	if in.HelmRelease == nil {
+	return in.deriveDelivery(apply)
+}
+
+// reasonDependencyNotReady is what a HelmRelease reports while a release it
+// depends on is not ready. That is waiting, not a failure of its own.
+const reasonDependencyNotReady = "DependencyNotReady"
+
+// deriveDelivery aggregates the HelmReleases of a cluster: any release that
+// failed on its own fails the cluster, all ready means ready, anything else is
+// delivering.
+func (in StatusInput) deriveDelivery(apply condition) Status {
+	expected := in.ExpectedReleases
+	if expected < len(in.HelmReleases) {
+		expected = len(in.HelmReleases)
+	}
+	if len(in.HelmReleases) == 0 {
 		return Status{Phase: PhaseInfraReady, Reason: apply.Reason, Message: "infrastructure is ready, the delivery is not created yet"}
 	}
-	hr := conditionsOf(in.HelmRelease)
-	if c, ok := hr["Stalled"]; ok && c.Status == "True" {
-		return failed(c)
+
+	var (
+		ready      int
+		waiting    []condition
+		firstFail  *Status
+		failedName string
+	)
+	for _, hr := range in.HelmReleases {
+		c := conditionsOf(hr)
+		if st, ok := c["Stalled"]; ok && st.Status == "True" {
+			if firstFail == nil {
+				f := failed(st)
+				firstFail, failedName = &f, hr.GetName()
+			}
+			continue
+		}
+		rd := c["Ready"]
+		switch {
+		case rd.Status == "True":
+			ready++
+		case rd.Status == "False" && rd.Reason != reasonDependencyNotReady:
+			if firstFail == nil {
+				f := failed(rd)
+				firstFail, failedName = &f, hr.GetName()
+			}
+		default:
+			waiting = append(waiting, rd)
+		}
 	}
-	ready := hr["Ready"]
-	switch ready.Status {
-	case "True":
-		return Status{Phase: PhaseReady, Reason: ready.Reason, Message: ready.Message}
-	case "False":
-		return failed(ready)
+
+	if firstFail != nil {
+		if len(in.HelmReleases) > 1 || expected > 1 {
+			firstFail.Message = fmt.Sprintf("%s: %s", failedName, firstFail.Message)
+		}
+		return *firstFail
 	}
-	return in.noProgress(Status{Phase: PhaseDelivering, Reason: ready.Reason, Message: ready.Message}, ready)
+	if ready == len(in.HelmReleases) && ready == expected {
+		msg := ""
+		if expected > 1 {
+			msg = fmt.Sprintf("%d of %d releases are ready", ready, expected)
+		} else if len(in.HelmReleases) == 1 {
+			msg = conditionsOf(in.HelmReleases[0])["Ready"].Message
+		}
+		reason := ""
+		if expected == 1 {
+			reason = conditionsOf(in.HelmReleases[0])["Ready"].Reason
+		}
+		return Status{Phase: PhaseReady, Reason: reason, Message: msg}
+	}
+
+	st := Status{Phase: PhaseDelivering}
+	if expected > 1 {
+		st.Message = fmt.Sprintf("%d of %d releases are ready", ready, expected)
+	} else if len(waiting) > 0 {
+		st.Reason, st.Message = waiting[0].Reason, waiting[0].Message
+	}
+	// Report no progress by the release that has waited the longest.
+	var oldest condition
+	for _, w := range waiting {
+		if oldest.LastTransition.IsZero() || (!w.LastTransition.IsZero() && w.LastTransition.Before(oldest.LastTransition)) {
+			oldest = w
+		}
+	}
+	return in.noProgress(st, oldest)
 }
 
 // noProgress marks a status that is not final and has not changed for too long.

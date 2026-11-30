@@ -48,8 +48,11 @@ const (
 // Optional items have their defaults applied; ProvisionVars and DeliveryValues
 // are never nil.
 type ClusterSpec struct {
-	Alias string
-	ID    string
+	// ChannelName is the channel of the cluster in the registry. It selects the
+	// branch of the channel repository.
+	ChannelName string
+	Alias       string
+	ID          string
 
 	ProvisionModuleRepo string
 	ProvisionModuleRef  string
@@ -81,6 +84,7 @@ func ParseSpec(cluster *api.Cluster) (*ClusterSpec, error) {
 	spec := &ClusterSpec{
 		Alias:                   cluster.Alias,
 		ID:                      cluster.ID,
+		ChannelName:             cluster.Channel,
 		ProvisionModuleRepo:     items[ConfigItemProvisionModuleRepo],
 		ProvisionModuleRef:      items[ConfigItemProvisionModuleRef],
 		ProvisionModulePath:     items[ConfigItemProvisionModulePath],
@@ -96,13 +100,20 @@ func ParseSpec(cluster *api.Cluster) (*ClusterSpec, error) {
 
 	var problems []string
 
-	required := []string{
-		ConfigItemProvisionModuleRepo,
-		ConfigItemProvisionModuleRef,
-		ConfigItemDeliveryRepoURL,
-		ConfigItemDeliveryChart,
-		ConfigItemDeliveryChartVersion,
-		ConfigItemDeliveryTargetNamespace,
+	// Without provision_module_repo the module comes from the channel (the same
+	// branch as the charts); without delivery_chart the releases come from the
+	// channel file. Each part can be given explicitly instead.
+	var required []string
+	if spec.ProvisionModuleRepo != "" {
+		required = append(required, ConfigItemProvisionModuleRef)
+	} else if strings.TrimSpace(items[ConfigItemProvisionModulePath]) == "" {
+		problems = append(problems, fmt.Sprintf("missing config item %q: it is the directory of the module in the channel", ConfigItemProvisionModulePath))
+	}
+	if spec.DeliveryChart != "" {
+		required = append(required, ConfigItemDeliveryRepoURL, ConfigItemDeliveryChartVersion, ConfigItemDeliveryTargetNamespace)
+	}
+	if (spec.ChannelModule() || spec.ChannelReleases()) && spec.ChannelName == "" {
+		problems = append(problems, "the cluster has no channel, which is needed to find its module and releases")
 	}
 	for _, key := range required {
 		if strings.TrimSpace(items[key]) == "" {
@@ -240,3 +251,10 @@ func shortYAMLError(err error) string {
 	}
 	return msg
 }
+
+// ChannelModule is true if the OpenTofu module comes from the channel.
+func (spec *ClusterSpec) ChannelModule() bool { return spec.ProvisionModuleRepo == "" }
+
+// ChannelReleases is true if the Helm releases come from the channel file
+// and not from the config items of a single chart.
+func (spec *ClusterSpec) ChannelReleases() bool { return spec.DeliveryChart == "" }

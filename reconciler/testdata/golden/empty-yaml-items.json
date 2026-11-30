@@ -1,5 +1,6 @@
 {
   "spec": {
+    "ChannelName": "",
     "Alias": "test-cluster",
     "ID": "test:id",
     "ProvisionModuleRepo": "oci://registry.example.org/modules/cluster",

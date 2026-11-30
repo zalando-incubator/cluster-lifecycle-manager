@@ -39,13 +39,13 @@ func (r *Reconciler) reportStatus(ctx context.Context, spec *ClusterSpec, res *R
 	if err != nil {
 		return fmt.Errorf("get Terraform %s: %w", n.terraform, err)
 	}
-	source, err := r.Client.Get(ctx, gvrOCIRepository, ns, n.provisionSource)
+	source, err := r.moduleSource(ctx, spec)
 	if err != nil {
-		return fmt.Errorf("get OCIRepository %s: %w", n.provisionSource, err)
+		return err
 	}
-	hr, err := r.Client.Get(ctx, gvrHelmRelease, ns, n.release)
+	releases, expected, err := r.deliveryObjects(ctx, spec)
 	if err != nil {
-		return fmt.Errorf("get HelmRelease %s: %w", n.release, err)
+		return err
 	}
 	outputsReady, err := r.outputsReady(ctx, n.outputs)
 	if err != nil {
@@ -53,7 +53,7 @@ func (r *Reconciler) reportStatus(ctx context.Context, spec *ClusterSpec, res *R
 	}
 
 	st := Derive(StatusInput{
-		Terraform: tf, HelmRelease: hr, ProvisionSource: source, OutputsReady: outputsReady,
+		Terraform: tf, HelmReleases: releases, ExpectedReleases: expected, ProvisionSource: source, OutputsReady: outputsReady,
 		Approve: spec.ProvisionApprove, Now: r.now(), StuckAfter: r.StuckAfter,
 	})
 	res.Status = st
