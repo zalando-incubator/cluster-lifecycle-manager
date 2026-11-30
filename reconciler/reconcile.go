@@ -114,6 +114,10 @@ func (r *Reconciler) reconcileResources(ctx context.Context, spec *ClusterSpec) 
 	if err := r.Config.validateNames(spec); err != nil {
 		return nil, err
 	}
+	if spec.ProvisionCredentials != "" && r.Config.CredentialsSetSecret == "" {
+		return nil, fmt.Errorf("config item %q is set to %q, but credentials sets are not enabled (flag --credentials-set-secret)",
+			ConfigItemProvisionCredentials, spec.ProvisionCredentials)
+	}
 	n := resourceNames(spec)
 	res := &Result{Cluster: spec.Alias, Stage: StageProvisioning}
 
@@ -136,7 +140,7 @@ func (r *Reconciler) reconcileResources(ctx context.Context, spec *ClusterSpec) 
 		return res, nil
 	}
 
-	tokenRef := r.Config.ClusterToken
+	tokenRef := r.Config.ClusterTokenFor(spec)
 	tokenSecret, err := r.Client.Get(ctx, gvrSecret, tokenRef.Namespace, tokenRef.Name)
 	if err != nil {
 		return res, fmt.Errorf("get token Secret %s/%s: %w", tokenRef.Namespace, tokenRef.Name, err)

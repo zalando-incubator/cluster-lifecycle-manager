@@ -51,6 +51,18 @@ type RenderConfig struct {
 	// of the created cluster.
 	ClusterToken SecretRef
 
+	// Credentials sets: an entry with the config item provision_credentials
+	// uses the Secret CredentialsSetSecret (a fmt pattern with the name of the
+	// set, for example "nebius-token-%s") instead of the credentials above. The
+	// Secret holds a short-lived token for the runner pods (key
+	// CredentialsSetRunnerKey, handed to the runner as the environment variable
+	// CredentialsSetRunnerEnv) and one for the kubeconfig (key
+	// CredentialsSetClusterKey). Empty CredentialsSetSecret disables sets.
+	CredentialsSetSecret     string
+	CredentialsSetRunnerEnv  string
+	CredentialsSetRunnerKey  string
+	CredentialsSetClusterKey string
+
 	// OCIPullSecret is the optional name of a Secret with registry credentials
 	// for the module repository.
 	OCIPullSecret string
@@ -170,27 +182,7 @@ func (c RenderConfig) Terraform(spec *ClusterSpec) *unstructured.Unstructured {
 		},
 		"runnerPodTemplate": map[string]interface{}{
 			"metadata": map[string]interface{}{"labels": c.runnerPodLabels()},
-			"spec": map[string]interface{}{
-				"volumes": []interface{}{
-					map[string]interface{}{
-						"name":   "provider-credentials",
-						"secret": map[string]interface{}{"secretName": c.RunnerCredentialsSecret},
-					},
-				},
-				"env": []interface{}{
-					map[string]interface{}{
-						"name":  c.RunnerCredentialsEnv,
-						"value": c.RunnerCredentialsMountPath + "/" + c.RunnerCredentialsFile,
-					},
-				},
-				"volumeMounts": []interface{}{
-					map[string]interface{}{
-						"name":      "provider-credentials",
-						"mountPath": c.RunnerCredentialsMountPath,
-						"readOnly":  true,
-					},
-				},
-			},
+			"spec":     c.runnerPodSpec(spec),
 		},
 	}
 	// "auto" approves every plan; for manual approval the field stays unset
@@ -272,4 +264,60 @@ func (c RenderConfig) Release(spec *ClusterSpec) *unstructured.Unstructured {
 	}
 	o.Object["spec"] = s
 	return o
+}
+
+// credentialsSetSecretName is the Secret of the credentials set of a cluster.
+func (c RenderConfig) credentialsSetSecretName(spec *ClusterSpec) string {
+	return fmt.Sprintf(c.CredentialsSetSecret, spec.ProvisionCredentials)
+}
+
+// runnerPodSpec gives the runner pods their provider credentials: a mounted
+// credentials file by default, or the token of the credentials set of the
+// cluster in an environment variable.
+func (c RenderConfig) runnerPodSpec(spec *ClusterSpec) map[string]interface{} {
+	if spec.ProvisionCredentials != "" {
+		return map[string]interface{}{
+			"env": []interface{}{
+				map[string]interface{}{
+					"name": c.CredentialsSetRunnerEnv,
+					"valueFrom": map[string]interface{}{
+						"secretKeyRef": map[string]interface{}{
+							"name": c.credentialsSetSecretName(spec),
+							"key":  c.CredentialsSetRunnerKey,
+						},
+					},
+				},
+			},
+		}
+	}
+	return map[string]interface{}{
+		"volumes": []interface{}{
+			map[string]interface{}{
+				"name":   "provider-credentials",
+				"secret": map[string]interface{}{"secretName": c.RunnerCredentialsSecret},
+			},
+		},
+		"env": []interface{}{
+			map[string]interface{}{
+				"name":  c.RunnerCredentialsEnv,
+				"value": c.RunnerCredentialsMountPath + "/" + c.RunnerCredentialsFile,
+			},
+		},
+		"volumeMounts": []interface{}{
+			map[string]interface{}{
+				"name":      "provider-credentials",
+				"mountPath": c.RunnerCredentialsMountPath,
+				"readOnly":  true,
+			},
+		},
+	}
+}
+
+// ClusterTokenFor is the Secret and key with the token for the kubeconfig of
+// the cluster.
+func (c RenderConfig) ClusterTokenFor(spec *ClusterSpec) SecretRef {
+	if spec.ProvisionCredentials != "" {
+		return SecretRef{Namespace: c.Namespace, Name: c.credentialsSetSecretName(spec), Key: c.CredentialsSetClusterKey}
+	}
+	return c.ClusterToken
 }

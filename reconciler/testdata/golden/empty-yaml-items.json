@@ -6,6 +6,7 @@
     "ProvisionModuleRef": "v1",
     "ProvisionModulePath": ".",
     "ProvisionApprove": "auto",
+    "ProvisionCredentials": "",
     "ProvisionVars": {},
     "DeliveryRepoURL": "oci://registry.example.org/charts",
     "DeliveryRepoType": "oci",

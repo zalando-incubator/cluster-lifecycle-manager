@@ -16,11 +16,12 @@ import (
 
 // Config items understood by the reconciler.
 const (
-	ConfigItemProvisionModuleRepo = "provision_module_repo"
-	ConfigItemProvisionModuleRef  = "provision_module_ref"
-	ConfigItemProvisionModulePath = "provision_module_path"
-	ConfigItemProvisionApprove    = "provision_approve"
-	ConfigItemProvisionVars       = "provision_vars"
+	ConfigItemProvisionModuleRepo  = "provision_module_repo"
+	ConfigItemProvisionModuleRef   = "provision_module_ref"
+	ConfigItemProvisionModulePath  = "provision_module_path"
+	ConfigItemProvisionApprove     = "provision_approve"
+	ConfigItemProvisionCredentials = "provision_credentials"
+	ConfigItemProvisionVars        = "provision_vars"
 
 	ConfigItemDeliveryRepoURL         = "delivery_repo_url"
 	ConfigItemDeliveryRepoType        = "delivery_repo_type"
@@ -54,7 +55,11 @@ type ClusterSpec struct {
 	ProvisionModuleRef  string
 	ProvisionModulePath string
 	ProvisionApprove    string
-	ProvisionVars       map[string]interface{}
+	// ProvisionCredentials names the credentials set (for example a tenant or
+	// an account) whose Secret holds the tokens used for this cluster. Empty
+	// means the default credentials of the reconciler.
+	ProvisionCredentials string
+	ProvisionVars        map[string]interface{}
 
 	DeliveryRepoURL         string
 	DeliveryRepoType        string
@@ -64,6 +69,9 @@ type ClusterSpec struct {
 	DeliveryTargetNamespace string
 	DeliveryValues          map[string]interface{}
 }
+
+// credentialsSetName limits the name of a credentials set, because it becomes part of a Secret name.
+var credentialsSetName = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$`)
 
 // ParseSpec parses the config items of a cluster. All problems (missing
 // required items and invalid YAML) are reported in a single error.
@@ -77,6 +85,7 @@ func ParseSpec(cluster *api.Cluster) (*ClusterSpec, error) {
 		ProvisionModuleRef:      items[ConfigItemProvisionModuleRef],
 		ProvisionModulePath:     items[ConfigItemProvisionModulePath],
 		ProvisionApprove:        items[ConfigItemProvisionApprove],
+		ProvisionCredentials:    strings.TrimSpace(items[ConfigItemProvisionCredentials]),
 		DeliveryRepoURL:         items[ConfigItemDeliveryRepoURL],
 		DeliveryRepoType:        items[ConfigItemDeliveryRepoType],
 		DeliveryChart:           items[ConfigItemDeliveryChart],
@@ -99,6 +108,11 @@ func ParseSpec(cluster *api.Cluster) (*ClusterSpec, error) {
 		if strings.TrimSpace(items[key]) == "" {
 			problems = append(problems, fmt.Sprintf("missing required config item %q", key))
 		}
+	}
+
+	if c := spec.ProvisionCredentials; c != "" && !credentialsSetName.MatchString(c) {
+		problems = append(problems, fmt.Sprintf("config item %q: %q is not a valid name (lowercase letters, digits and '-', at most 40 characters)",
+			ConfigItemProvisionCredentials, c))
 	}
 
 	var err error

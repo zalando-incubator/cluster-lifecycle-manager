@@ -6,6 +6,7 @@
     "ProvisionModuleRef": "v1",
     "ProvisionModulePath": "modules/cluster",
     "ProvisionApprove": "manual",
+    "ProvisionCredentials": "",
     "ProvisionVars": {
       "cluster_name": "poc3",
       "enabled": true,

@@ -427,3 +427,36 @@ func TestBuildKubeconfig(t *testing.T) {
 	_, err = BuildKubeconfig("poc3", "x", testCA, " ")
 	require.ErrorContains(t, err, "token")
 }
+
+func TestReconcileUsesTheTokenOfTheCredentialsSet(t *testing.T) {
+	cfg := testRenderConfig
+	cfg.CredentialsSetSecret = "tokens-%s"
+	cfg.CredentialsSetRunnerEnv = "PROVIDER_TOKEN"
+	cfg.CredentialsSetRunnerKey = "runner"
+	cfg.CredentialsSetClusterKey = "cluster"
+	spec := testSpec(t, map[string]string{ConfigItemProvisionCredentials: "tenant-a"})
+
+	m := newMemClient()
+	m.withOutputs()
+	m.withToken("default-token") // the default token must not be used
+	r := &Reconciler{Client: m, Config: cfg}
+
+	// the Secret of the set does not exist yet: nothing is delivered
+	_, err := r.Reconcile(context.Background(), spec)
+	require.ErrorContains(t, err, "tokens-tenant-a")
+	require.False(t, m.has(gvrSecret, "flux-system", "kubeconfig-poc3"))
+
+	m.put(gvrSecret, "flux-system", "tokens-tenant-a", map[string]string{"cluster": "set-token", "runner": "r"})
+	_, err = r.Reconcile(context.Background(), spec)
+	require.NoError(t, err)
+	kc, _ := secretValue(m.objs[key(gvrSecret, "flux-system", "kubeconfig-poc3")], KubeconfigKey)
+	require.Contains(t, kc, "token: set-token")
+	require.NotContains(t, kc, "default-token")
+}
+
+func TestCredentialsSetNeedsTheFeature(t *testing.T) {
+	spec := testSpec(t, map[string]string{ConfigItemProvisionCredentials: "tenant-a"})
+	r := &Reconciler{Client: newMemClient(), Config: testRenderConfig} // sets not enabled
+	_, err := r.Reconcile(context.Background(), spec)
+	require.ErrorContains(t, err, "credentials sets are not enabled")
+}
