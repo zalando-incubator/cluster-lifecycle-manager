@@ -58,9 +58,11 @@ func sanitizeTagValue(value string) string {
 	return builder.String()
 }
 
-// validTagRune matches [\p{L}\p{Z}\p{N}_.:/=+\-@].
+// validTagRune matches [\p{L}\p{Z}\p{N}_.:/=+\-@]. It uses the Unicode
+// separator category instead of unicode.IsSpace, which also accepts control
+// characters such as tab, newline and U+0085 that CloudFormation rejects.
 func validTagRune(r rune) bool {
-	if unicode.IsLetter(r) || unicode.IsSpace(r) || unicode.IsNumber(r) {
+	if unicode.IsLetter(r) || unicode.Is(unicode.Z, r) || unicode.IsNumber(r) {
 		return true
 	}
 	switch r {

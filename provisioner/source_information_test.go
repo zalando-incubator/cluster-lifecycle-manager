@@ -64,3 +64,13 @@ func TestSourceInformationSanitizesValues(t *testing.T) {
 	tags = sourceInformation(channel.Origin{FilePath: long})
 	require.Len(t, tags["deployment.zalando.org/repository-file-path"], 256)
 }
+
+func TestSourceInformationReplacesControlWhitespace(t *testing.T) {
+	// tab, newline, carriage return and NEL are not in \p{Z}, CloudFormation rejects them
+	tags := sourceInformation(channel.Origin{FilePath: "a\tb\nc\rd\u0085e"})
+	require.Equal(t, "a_b_c_d_e", tags["deployment.zalando.org/repository-file-path"])
+
+	// space separators (\p{Z}) are allowed
+	tags = sourceInformation(channel.Origin{FilePath: "a b\u00a0c\u3000d"})
+	require.Equal(t, "a b\u00a0c\u3000d", tags["deployment.zalando.org/repository-file-path"])
+}
