@@ -70,6 +70,7 @@ func TestParseSpec(t *testing.T) {
 	require.Equal(t, &ClusterSpec{
 		Alias:                   "new-cluster",
 		ID:                      "nebius:new-cluster",
+		Provider:                "zalando-nebius",
 		ProvisionModuleRepo:     "oci://registry.example.org/modules/cluster",
 		ProvisionModuleRef:      "v1",
 		ProvisionModulePath:     "modules/cluster",

@@ -404,6 +404,8 @@ func (c RenderConfig) ChannelReleases(spec *ClusterSpec, ch *Channel) []*unstruc
 			"storageNamespace": c.HelmRecordsNamespace,
 			"install":          map[string]interface{}{"createNamespace": true},
 		}
+		// The identity of the cluster, for the role names and account ids that charts build.
+		s["values"] = map[string]interface{}{"cluster": ClusterValues(spec)}
 		if rel.Name == c.ChannelBootstrap {
 			s["targetNamespace"] = c.HelmRecordsNamespace
 		} else {
@@ -424,6 +426,23 @@ func (c RenderConfig) ChannelReleases(spec *ClusterSpec, ch *Channel) []*unstruc
 		out = append(out, o)
 	}
 	return out
+}
+
+// ClusterValues is the value "cluster" of every release of a channel: the identity of the cluster, with the
+// names of CLM (.Cluster.LocalID, .Cluster.Region, ...) in lower camel case. Charts use it for what differs
+// per cluster and is not a config item, for example the ARN of an IAM role:
+// arn:aws:iam::<infrastructureAccountID>:role/<localID>-app-<component>. Nothing in it is secret.
+func ClusterValues(spec *ClusterSpec) map[string]interface{} {
+	return map[string]interface{}{
+		"id":                      spec.ID,
+		"alias":                   spec.Alias,
+		"localID":                 spec.LocalID,
+		"provider":                spec.Provider,
+		"region":                  spec.Region,
+		"environment":             spec.Environment,
+		"channel":                 spec.ChannelName,
+		"infrastructureAccountID": spec.InfrastructureAccountID,
+	}
 }
 
 // releaseObjectName is the name of the HelmRelease of a channel release.

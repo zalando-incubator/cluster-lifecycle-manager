@@ -54,6 +54,15 @@ type ClusterSpec struct {
 	Alias       string
 	ID          string
 
+	// The identity of the cluster, handed to every release of a channel as the
+	// values "cluster" (see ClusterValues). The names are the ones of CLM
+	// (.Cluster.LocalID, .Cluster.Region, ...), so that ported manifests keep them.
+	LocalID                 string
+	Provider                string
+	Region                  string
+	Environment             string
+	InfrastructureAccountID string
+
 	ProvisionModuleRepo string
 	ProvisionModuleRef  string
 	ProvisionModulePath string
@@ -85,6 +94,11 @@ func ParseSpec(cluster *api.Cluster) (*ClusterSpec, error) {
 		Alias:                   cluster.Alias,
 		ID:                      cluster.ID,
 		ChannelName:             cluster.Channel,
+		LocalID:                 cluster.LocalID,
+		Provider:                string(cluster.Provider),
+		Region:                  cluster.Region,
+		Environment:             cluster.Environment,
+		InfrastructureAccountID: cluster.InfrastructureAccountID(),
 		ProvisionModuleRepo:     items[ConfigItemProvisionModuleRepo],
 		ProvisionModuleRef:      items[ConfigItemProvisionModuleRef],
 		ProvisionModulePath:     items[ConfigItemProvisionModulePath],

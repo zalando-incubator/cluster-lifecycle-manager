@@ -100,3 +100,35 @@ func TestChannelWithAnInvalidFileFails(t *testing.T) {
 	require.ErrorContains(t, err, "channel")
 	require.False(t, m.has(gvrHelmRelease, "flux-system", "extra-poc3"))
 }
+
+// Charts build role ARNs from the identity of the cluster, as the CLM manifests do.
+func TestChannelReleasesGetTheClusterIdentity(t *testing.T) {
+	spec := channelSpec(t)
+	spec.LocalID = "poc3"
+	spec.Provider = "zalando-nebius"
+	spec.Region = "eu-central-1"
+	spec.Environment = "test"
+	spec.InfrastructureAccountID = "416911024584"
+
+	ch := &Channel{Releases: []ChannelRelease{
+		{Name: "cluster-base", Namespace: "cluster-base"},
+		{Name: "extra", Namespace: "extra", DependsOn: []string{"cluster-base"}},
+	}}
+	objs := channelConfig().ChannelReleases(spec, ch)
+	require.Len(t, objs, 2)
+	for _, o := range objs {
+		cluster, found, err := unstructured.NestedMap(o.Object, "spec", "values", "cluster")
+		require.NoError(t, err)
+		require.True(t, found, o.GetName())
+		require.Equal(t, map[string]interface{}{
+			"id":                      spec.ID,
+			"alias":                   "poc3",
+			"localID":                 "poc3",
+			"provider":                "zalando-nebius",
+			"region":                  "eu-central-1",
+			"environment":             "test",
+			"channel":                 "dev",
+			"infrastructureAccountID": "416911024584",
+		}, cluster, o.GetName())
+	}
+}
