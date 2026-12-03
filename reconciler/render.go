@@ -72,6 +72,11 @@ type RenderConfig struct {
 	// charts come from there unless the entry says otherwise.
 	ChannelRepoURL    string
 	ChannelRepoSecret string // optional Secret with the credentials to read the repository
+	// IdentityRunnerCPU and IdentityRunnerMemory are the requests and limits of the runner pod of the AWS side of
+	// a cluster. The AWS provider needs about a gigabyte; the platform gives pods without resources 100Mi, which
+	// kills the provider ("timeout while waiting for plugin to start"). Empty leaves the default of the platform.
+	IdentityRunnerCPU    string
+	IdentityRunnerMemory string
 	// ChannelBootstrap is the release of a channel that creates the namespace
 	// for the Helm release records. Every other release depends on it.
 	ChannelBootstrap string
@@ -245,11 +250,32 @@ func (c RenderConfig) IdentityTerraform(spec *ClusterSpec) *unstructured.Unstruc
 			"metadata": map[string]interface{}{"labels": c.runnerPodLabels()},
 		},
 	}
+	if c.IdentityRunnerCPU != "" || c.IdentityRunnerMemory != "" {
+		// Requests equal limits: the admission controller of the platform rejects limits above requests.
+		res := map[string]interface{}{}
+		if c.IdentityRunnerCPU != "" {
+			res["cpu"] = c.IdentityRunnerCPU
+		}
+		if c.IdentityRunnerMemory != "" {
+			res["memory"] = c.IdentityRunnerMemory
+		}
+		s["runnerPodTemplate"].(map[string]interface{})["spec"] = map[string]interface{}{
+			"resources": map[string]interface{}{"requests": res, "limits": copyMap(res)},
+		}
+	}
 	if spec.ProvisionApprove == ApproveAuto {
 		s["approvePlan"] = "auto"
 	}
 	o.Object["spec"] = s
 	return o
+}
+
+func copyMap(m map[string]interface{}) map[string]interface{} {
+	out := make(map[string]interface{}, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
 }
 
 func (c RenderConfig) runnerPodLabels() map[string]interface{} {

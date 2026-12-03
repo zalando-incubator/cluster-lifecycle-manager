@@ -118,3 +118,14 @@ func TestDeriveTheAWSIdentity(t *testing.T) {
 	st = Derive(base(tfWith("i", done...), true))
 	require.Equal(t, PhaseInfraReady, st.Phase)
 }
+
+// The platform gives pods without resources 100Mi, which kills the AWS provider.
+func TestIdentityRunnerGetsResources(t *testing.T) {
+	cfg := channelConfig()
+	cfg.IdentityRunnerCPU = "500m"
+	cfg.IdentityRunnerMemory = "1Gi"
+	o := cfg.IdentityTerraform(identitySpec(t))
+	spec := o.Object["spec"].(map[string]interface{})["runnerPodTemplate"].(map[string]interface{})["spec"].(map[string]interface{})
+	want := map[string]interface{}{"cpu": "500m", "memory": "1Gi"}
+	require.Equal(t, map[string]interface{}{"requests": want, "limits": want}, spec["resources"])
+}

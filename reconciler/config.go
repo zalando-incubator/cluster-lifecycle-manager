@@ -81,6 +81,8 @@ func (cfg *Config) ParseFlags() {
 	kingpin.Flag("channel-repo-secret", "Secret with the credentials to read the channel repository.").Envar("CHANNEL_REPO_SECRET").StringVar(&cfg.Render.ChannelRepoSecret)
 	kingpin.Flag("channel-bootstrap-release", "Release of a channel that is installed first and creates the namespace for the Helm records.").Default("cluster-base").StringVar(&cfg.Render.ChannelBootstrap)
 	kingpin.Flag("helm-records-namespace", "Namespace on the created clusters where Helm keeps its release records.").Default("helm-releases").StringVar(&cfg.Render.HelmRecordsNamespace)
+	kingpin.Flag("identity-runner-cpu", "CPU request and limit of the runner pod of the AWS side of a cluster.").Default("500m").StringVar(&cfg.Render.IdentityRunnerCPU)
+	kingpin.Flag("identity-runner-memory", "Memory request and limit of the runner pod of the AWS side of a cluster. The AWS provider needs about 1Gi.").Default("1Gi").StringVar(&cfg.Render.IdentityRunnerMemory)
 	kingpin.Flag("oci-provider", "Flux provider used to authenticate to the module repository: generic, aws, azure or gcp. Default: the Flux default.").Envar("OCI_PROVIDER").EnumVar(&cfg.Render.OCIProvider, "", "generic", "aws", "azure", "gcp")
 	kingpin.Flag("runner-pod-application", "Value of the application label of the runner pods.").Default("kubernetes").StringVar(&cfg.Render.RunnerPodApplication)
 	kingpin.Flag("runner-pod-component", "Value of the component label of the runner pods. Defaults to --name.").StringVar(&cfg.Render.RunnerPodComponent)
