@@ -27,6 +27,8 @@
         "b"
       ]
     },
+    "IdentityModulePath": "",
+    "IdentityVars": {},
     "DeliveryRepoURL": "oci://registry.example.org/charts",
     "DeliveryRepoType": "oci",
     "DeliveryChart": "example-chart",

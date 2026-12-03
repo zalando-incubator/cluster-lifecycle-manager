@@ -52,10 +52,22 @@ func (r *Reconciler) reportStatus(ctx context.Context, spec *ClusterSpec, res *R
 		return err
 	}
 
-	st := Derive(StatusInput{
+	in := StatusInput{
 		Terraform: tf, HelmReleases: releases, ExpectedReleases: expected, ProvisionSource: source, OutputsReady: outputsReady,
 		Approve: spec.ProvisionApprove, Now: r.now(), StuckAfter: r.StuckAfter,
-	})
+	}
+	if spec.IdentityModule() {
+		in.IdentityExpected = true
+		if in.Identity, err = r.Client.Get(ctx, gvrTerraform, ns, n.identity); err != nil {
+			return fmt.Errorf("get Terraform %s: %w", n.identity, err)
+		}
+		identityOutputs, err := r.Client.Get(ctx, gvrSecret, ns, n.identityOutputs)
+		if err != nil {
+			return fmt.Errorf("get outputs Secret %s: %w", n.identityOutputs, err)
+		}
+		in.IdentityOutputsReady = identityOutputs != nil
+	}
+	st := Derive(in)
 	res.Status = st
 
 	prev, err := r.Client.Get(ctx, gvrConfigMap, ns, n.status)

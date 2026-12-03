@@ -71,6 +71,7 @@ func TestParseSpec(t *testing.T) {
 		Alias:                   "new-cluster",
 		ID:                      "nebius:new-cluster",
 		Provider:                "zalando-nebius",
+		IdentityVars:            map[string]interface{}{},
 		ProvisionModuleRepo:     "oci://registry.example.org/modules/cluster",
 		ProvisionModuleRef:      "v1",
 		ProvisionModulePath:     "modules/cluster",

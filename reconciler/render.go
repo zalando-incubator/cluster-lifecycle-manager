@@ -18,6 +18,10 @@ const (
 	OutputCACertificate = "ca_certificate"
 	OutputOIDCIssuer    = "oidc_issuer"
 
+	// Keys of the outputs Secret of the module of the AWS side.
+	OutputRoleARNs        = "role_arns"
+	OutputOIDCProviderARN = "oidc_provider_arn"
+
 	// KubeconfigKey is the key of the kubeconfig Secret.
 	KubeconfigKey = "value"
 
@@ -93,6 +97,8 @@ type RenderConfig struct {
 type names struct {
 	provisionSource string // OCIRepository
 	channelSource   string // GitRepository, shared by all clusters of a channel
+	identity        string // Terraform of the AWS side of the cluster
+	identityOutputs string // Secret
 	terraform       string
 	outputs         string // Secret written by tofu-controller
 	kubeconfig      string // Secret
@@ -105,6 +111,8 @@ func resourceNames(spec *ClusterSpec) names {
 	return names{
 		provisionSource: "provision-" + spec.Alias,
 		channelSource:   "channel-" + spec.ChannelName,
+		identity:        "identity-" + spec.Alias,
+		identityOutputs: "tfout-identity-" + spec.Alias,
 		terraform:       "cluster-" + spec.Alias,
 		outputs:         "tfout-" + spec.Alias,
 		kubeconfig:      "kubeconfig-" + spec.Alias,
@@ -122,6 +130,9 @@ func (c RenderConfig) validateNames(spec *ClusterSpec) error {
 	}
 	n := resourceNames(spec)
 	list := []string{n.provisionSource, n.terraform, n.outputs, n.kubeconfig, n.status}
+	if spec.IdentityModule() {
+		list = append(list, n.identity, n.identityOutputs, n.channelSource)
+	}
 	if spec.ChannelReleases() {
 		list = append(list, n.channelSource)
 	} else {
@@ -203,6 +214,37 @@ func (c RenderConfig) Terraform(spec *ClusterSpec) *unstructured.Unstructured {
 	}
 	// "auto" approves every plan; for manual approval the field stays unset
 	// and the plan is approved on the resource.
+	if spec.ProvisionApprove == ApproveAuto {
+		s["approvePlan"] = "auto"
+	}
+	o.Object["spec"] = s
+	return o
+}
+
+// IdentityTerraform renders the Terraform resource of the AWS side of a cluster: the module is in the channel, the
+// issuer and the other outputs of the cluster module arrive as variables from its outputs Secret, and it waits for
+// the Terraform resource of the cluster. The runner uses the AWS identity of its service account; there are no
+// provider credentials of the cluster's tenant in it.
+func (c RenderConfig) IdentityTerraform(spec *ClusterSpec) *unstructured.Unstructured {
+	n := resourceNames(spec)
+	o := c.object("infra.contrib.fluxcd.io/v1alpha2", "Terraform", n.identity, spec)
+	s := map[string]interface{}{
+		"interval":                   sourceInterval,
+		"path":                       spec.IdentityModulePath,
+		"destroyResourcesOnDeletion": false,
+		"sourceRef":                  map[string]interface{}{"kind": "GitRepository", "name": n.channelSource, "namespace": c.Namespace},
+		"serviceAccountName":         c.RunnerServiceAccount,
+		"dependsOn":                  []interface{}{map[string]interface{}{"name": n.terraform}},
+		"varsFrom":                   []interface{}{map[string]interface{}{"kind": "Secret", "name": n.outputs}},
+		"vars":                       spec.IdentityTerraformVars(),
+		"writeOutputsToSecret": map[string]interface{}{
+			"name":    n.identityOutputs,
+			"outputs": []interface{}{OutputRoleARNs, OutputOIDCProviderARN},
+		},
+		"runnerPodTemplate": map[string]interface{}{
+			"metadata": map[string]interface{}{"labels": c.runnerPodLabels()},
+		},
+	}
 	if spec.ProvisionApprove == ApproveAuto {
 		s["approvePlan"] = "auto"
 	}

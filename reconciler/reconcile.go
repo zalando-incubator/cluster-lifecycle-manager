@@ -147,6 +147,27 @@ func (r *Reconciler) reconcileResources(ctx context.Context, spec *ClusterSpec) 
 		return res, nil
 	}
 
+	// The AWS side (IAM OIDC provider and roles) has to exist before anything is delivered: the components
+	// assume these roles. Its module comes from the channel, like the cluster's module may.
+	if spec.IdentityModule() {
+		if !spec.ChannelModule() {
+			if err := r.apply(ctx, res, r.Config.ChannelSource(spec)); err != nil {
+				return res, err
+			}
+		}
+		if err := r.apply(ctx, res, r.Config.IdentityTerraform(spec)); err != nil {
+			return res, err
+		}
+		identity, err := r.Client.Get(ctx, gvrSecret, r.Config.Namespace, n.identityOutputs)
+		if err != nil {
+			return res, fmt.Errorf("get outputs Secret %s: %w", n.identityOutputs, err)
+		}
+		if identity == nil {
+			res.Waiting = fmt.Sprintf("AWS identity: outputs Secret %s does not exist yet", n.identityOutputs)
+			return res, nil
+		}
+	}
+
 	tokenRef := r.Config.ClusterTokenFor(spec)
 	tokenSecret, err := r.Client.Get(ctx, gvrSecret, tokenRef.Namespace, tokenRef.Name)
 	if err != nil {

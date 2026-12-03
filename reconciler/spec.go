@@ -23,6 +23,11 @@ const (
 	ConfigItemProvisionCredentials = "provision_credentials"
 	ConfigItemProvisionVars        = "provision_vars"
 
+	// The AWS side of a cluster (IAM OIDC provider and roles of its components) is a second module of the
+	// channel, run after the cluster exists. Without the path the cluster has none.
+	ConfigItemProvisionIdentityModulePath = "provision_identity_module_path"
+	ConfigItemProvisionIdentityVars       = "provision_identity_vars"
+
 	ConfigItemDeliveryRepoURL         = "delivery_repo_url"
 	ConfigItemDeliveryRepoType        = "delivery_repo_type"
 	ConfigItemDeliveryChart           = "delivery_chart"
@@ -73,6 +78,11 @@ type ClusterSpec struct {
 	ProvisionCredentials string
 	ProvisionVars        map[string]interface{}
 
+	// IdentityModulePath is the directory of the module of the AWS side of the cluster in the channel; empty
+	// means there is none. IdentityVars are extra variables of that module (for example app_roles).
+	IdentityModulePath string
+	IdentityVars       map[string]interface{}
+
 	DeliveryRepoURL         string
 	DeliveryRepoType        string
 	DeliveryChart           string
@@ -104,6 +114,7 @@ func ParseSpec(cluster *api.Cluster) (*ClusterSpec, error) {
 		ProvisionModulePath:     items[ConfigItemProvisionModulePath],
 		ProvisionApprove:        items[ConfigItemProvisionApprove],
 		ProvisionCredentials:    strings.TrimSpace(items[ConfigItemProvisionCredentials]),
+		IdentityModulePath:      strings.TrimSpace(items[ConfigItemProvisionIdentityModulePath]),
 		DeliveryRepoURL:         items[ConfigItemDeliveryRepoURL],
 		DeliveryRepoType:        items[ConfigItemDeliveryRepoType],
 		DeliveryChart:           items[ConfigItemDeliveryChart],
@@ -140,7 +151,19 @@ func ParseSpec(cluster *api.Cluster) (*ClusterSpec, error) {
 			ConfigItemProvisionCredentials, c))
 	}
 
+	if spec.IdentityModule() {
+		if spec.ChannelName == "" {
+			problems = append(problems, fmt.Sprintf("config item %q needs a channel: the module is in the channel", ConfigItemProvisionIdentityModulePath))
+		}
+		if spec.LocalID == "" || spec.InfrastructureAccountID == "" {
+			problems = append(problems, fmt.Sprintf("config item %q needs the local id and the infrastructure account of the cluster (aws:<12 digits>)", ConfigItemProvisionIdentityModulePath))
+		}
+	}
+
 	var err error
+	if spec.IdentityVars, err = parseYAMLMap(items[ConfigItemProvisionIdentityVars]); err != nil {
+		problems = append(problems, fmt.Sprintf("config item %q: %v", ConfigItemProvisionIdentityVars, err))
+	}
 	if spec.ProvisionVars, err = parseYAMLMap(items[ConfigItemProvisionVars]); err != nil {
 		problems = append(problems, fmt.Sprintf("config item %q: %v", ConfigItemProvisionVars, err))
 	}
@@ -226,6 +249,37 @@ func (spec *ClusterSpec) TerraformVars() []interface{} {
 		vars = append(vars, map[string]interface{}{"name": name, "value": spec.ProvisionVars[name]})
 	}
 	return vars
+}
+
+// IdentityModule reports whether the cluster has a module for its AWS side.
+func (spec *ClusterSpec) IdentityModule() bool {
+	return spec.IdentityModulePath != ""
+}
+
+// IdentityTerraformVars returns the variables of the module of the AWS side: the identity of the cluster, then
+// the config item provision_identity_vars (which wins). The outputs of the cluster module (the issuer) arrive
+// through varsFrom of the outputs Secret.
+func (spec *ClusterSpec) IdentityTerraformVars() []interface{} {
+	vars := map[string]interface{}{
+		"cluster_local_id": spec.LocalID,
+		"account_id":       spec.InfrastructureAccountID,
+	}
+	if spec.Region != "" {
+		vars["region"] = spec.Region
+	}
+	for k, v := range spec.IdentityVars {
+		vars[k] = v
+	}
+	names := make([]string, 0, len(vars))
+	for name := range vars {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]interface{}, 0, len(names))
+	for _, name := range names {
+		out = append(out, map[string]interface{}{"name": name, "value": vars[name]})
+	}
+	return out
 }
 
 // HelmValues returns the values for the "values" field of the HelmRelease,

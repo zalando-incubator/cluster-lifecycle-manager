@@ -59,6 +59,11 @@ type StatusInput struct {
 	ProvisionSource *unstructured.Unstructured
 	// OutputsReady is true if the outputs Secret has the endpoint and CA.
 	OutputsReady bool
+	// IdentityExpected is true if the cluster has a module for its AWS side. Identity is its Terraform resource
+	// (nil if it does not exist) and IdentityOutputsReady tells that its outputs Secret exists.
+	IdentityExpected     bool
+	Identity             *unstructured.Unstructured
+	IdentityOutputsReady bool
 	// Approve is the config item provision_approve.
 	Approve    string
 	Now        time.Time
@@ -164,8 +169,64 @@ func Derive(in StatusInput) Status {
 		return in.noProgress(st, ready)
 	}
 
+	// The cluster exists. If it has an AWS side, that has to exist before the delivery.
+	if in.IdentityExpected {
+		if st, waiting := in.deriveIdentity(); waiting {
+			return st
+		}
+	}
 	// The infrastructure exists. What is left is the delivery.
 	return in.deriveDelivery(apply)
+}
+
+// deriveIdentity derives the state of the AWS side of the cluster. It returns true with a status while the AWS
+// side does not exist yet or failed; false means it exists.
+func (in StatusInput) deriveIdentity() (Status, bool) {
+	const prefix = "AWS identity: "
+	prefixed := func(st Status) Status {
+		st.Message = prefix + st.Message
+		return st
+	}
+	if in.Identity == nil {
+		return Status{Phase: PhasePending, Message: prefix + "Terraform resource does not exist yet"}, true
+	}
+	tf := conditionsOf(in.Identity)
+
+	// The source may not have its artifact yet: waiting, not a failure.
+	if c, ok := tf["Ready"]; ok && c.Status == "False" && c.Reason == "ArtifactFailed" {
+		return Status{Phase: PhasePending, Reason: "WaitingForSource", Message: prefix + c.Message}, true
+	}
+	// The resource waits for the Terraform resource of the cluster.
+	if c, ok := tf["Ready"]; ok && c.Status == "False" && c.Reason == reasonDependencyNotReady {
+		return Status{Phase: PhasePending, Reason: c.Reason, Message: prefix + c.Message}, true
+	}
+	if c, ok := tf["Stalled"]; ok && c.Status == "True" {
+		return prefixed(failed(c)), true
+	}
+	if c, ok := tf["Plan"]; ok && c.Status == "False" && c.Reason != "TerraformPlannedNoChanges" {
+		return prefixed(failed(c)), true
+	}
+	if c, ok := tf["Apply"]; ok && c.Status == "False" {
+		return prefixed(failed(c)), true
+	}
+	if c, ok := tf["Ready"]; ok && c.Status == "False" {
+		return prefixed(failed(c)), true
+	}
+	if c, ok := tf["Plan"]; ok && c.Status == "True" && c.Reason == "TerraformPlannedWithChanges" {
+		if in.Approve == ApproveManual {
+			return Status{Phase: PhaseAwaitingApproval, Reason: c.Reason, Message: prefix + c.Message}, true
+		}
+		return in.noProgress(prefixed(Status{Phase: PhaseApplying, Reason: c.Reason, Message: c.Message}), tf["Ready"]), true
+	}
+	if c, ok := tf["Apply"]; ok && c.Status == "Unknown" {
+		return in.noProgress(prefixed(Status{Phase: PhaseApplying, Reason: c.Reason, Message: c.Message}), tf["Ready"]), true
+	}
+	apply, output := tf["Apply"], tf["Output"]
+	if apply.Status != "True" || output.Status != "True" || !in.IdentityOutputsReady {
+		ready := tf["Ready"]
+		return in.noProgress(prefixed(Status{Phase: PhasePlanning, Reason: ready.Reason, Message: ready.Message}), ready), true
+	}
+	return Status{}, false
 }
 
 // reasonDependencyNotReady is what a HelmRelease reports while a release it
