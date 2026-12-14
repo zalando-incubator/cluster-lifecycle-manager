@@ -410,3 +410,33 @@ func TestNebiusProvisionerDryRunDoesNotCreate(t *testing.T) {
 	cluster.ConfigItems[ConfigItemProvisionVars] = "- a list"
 	require.ErrorContains(t, p.createCluster(context.Background(), log.NewEntry(log.New()), cluster), ConfigItemProvisionVars)
 }
+
+func TestRenderTerraformProviderConfig(t *testing.T) {
+	spec, err := parseTofuClusterSpec(testCluster())
+	require.NoError(t, err)
+
+	cfg := testRenderConfig()
+	_, set := cfg.terraform(spec).Object["spec"].(map[string]interface{})["fileMappings"]
+	require.False(t, set, "without a provider config Secret nothing is injected")
+
+	cfg.ProviderConfigSecret = "nebius-provider"
+	mappings := cfg.terraform(spec).Object["spec"].(map[string]interface{})["fileMappings"].([]interface{})
+	require.Equal(t, []interface{}{map[string]interface{}{
+		"secretRef": map[string]interface{}{"name": "nebius-provider", "key": "provider.tf"},
+		"location":  "workspace",
+		"path":      "platform-provider.tf",
+	}}, mappings)
+}
+
+func TestRenderTerraformMountsCredentialsFile(t *testing.T) {
+	spec, err := parseTofuClusterSpec(testCluster())
+	require.NoError(t, err)
+	pod := testRenderConfig().terraform(spec).Object["spec"].(map[string]interface{})["runnerPodTemplate"].(map[string]interface{})["spec"].(map[string]interface{})
+
+	require.Equal(t, []interface{}{map[string]interface{}{
+		"name": "provider-credentials", "secret": map[string]interface{}{"secretName": "nebius-service-account"},
+	}}, pod["volumes"])
+	require.Equal(t, []interface{}{map[string]interface{}{
+		"name": "NEBIUS_CREDENTIALS_FILE", "value": "/var/run/secrets/nebius/credentials.json",
+	}}, pod["env"])
+}

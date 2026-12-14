@@ -66,6 +66,7 @@ type LifecycleManagerConfig struct {
 	ClusterCreationCredsMountPath string
 	ClusterCreationCredsFile      string
 	ClusterCreationOCIPullSecret  string
+	ClusterCreationProviderSecret string
 	ClusterCreationOCIProvider    string
 	ClusterCreationRunnerPodApp   string
 	ClusterCreationRunnerPodComp  string
@@ -129,6 +130,7 @@ func (cfg *LifecycleManagerConfig) ParseFlags() string {
 	kingpin.Flag("nebius-runner-credentials-mount-path", "Directory the credentials are mounted at in the runner pods.").Default("/var/run/secrets/nebius").StringVar(&cfg.ClusterCreationCredsMountPath)
 	kingpin.Flag("nebius-runner-credentials-file", "File name of the credentials in the credentials Secret.").Default("credentials.json").StringVar(&cfg.ClusterCreationCredsFile)
 	kingpin.Flag("nebius-module-pull-secret", "Optional Secret with registry credentials for the cluster module repository.").StringVar(&cfg.ClusterCreationOCIPullSecret)
+	kingpin.Flag("nebius-provider-config-secret", "Optional Secret with a provider.tf that declares the Nebius provider with the mounted credentials file. Injected into the workspace of the runner.").StringVar(&cfg.ClusterCreationProviderSecret)
 	kingpin.Flag("nebius-module-oci-provider", "Flux provider used to authenticate to the module repository.").EnumVar(&cfg.ClusterCreationOCIProvider, "", "generic", "aws", "azure", "gcp")
 	kingpin.Flag("nebius-runner-pod-application", "Value of the application label of the runner pods.").Default("kubernetes").StringVar(&cfg.ClusterCreationRunnerPodApp)
 	kingpin.Flag("nebius-runner-pod-component", "Value of the component label of the runner pods. Defaults to the component name.").StringVar(&cfg.ClusterCreationRunnerPodComp)

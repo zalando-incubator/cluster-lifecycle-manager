@@ -21,6 +21,7 @@ type ClusterCreationConfig struct {
 	RunnerCredentialsEnv       string
 	RunnerCredentialsMountPath string
 	RunnerCredentialsFile      string
+	ProviderConfigSecret       string
 	OCIPullSecret              string
 	OCIProvider                string
 	RunnerPodApplication       string
@@ -40,6 +41,7 @@ func (c ClusterCreationConfig) renderConfig() tofuRenderConfig {
 		RunnerCredentialsEnv:       c.RunnerCredentialsEnv,
 		RunnerCredentialsMountPath: c.RunnerCredentialsMountPath,
 		RunnerCredentialsFile:      c.RunnerCredentialsFile,
+		ProviderConfigSecret:       c.ProviderConfigSecret,
 		OCIPullSecret:              c.OCIPullSecret,
 		OCIProvider:                c.OCIProvider,
 		RunnerPodApplication:       c.RunnerPodApplication,

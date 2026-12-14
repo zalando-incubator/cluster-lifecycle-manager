@@ -17,6 +17,11 @@ const (
 	tofuOutputOIDCIssuer    = "oidc_issuer"
 
 	tofuLabelManagedBy = "app.kubernetes.io/managed-by"
+
+	// providerConfigKey is the key of the provider configuration in its Secret, and providerConfigFile is the file
+	// it is written to in the workspace of the runner.
+	providerConfigKey  = "provider.tf"
+	providerConfigFile = "platform-provider.tf"
 )
 
 // tofuRenderConfig is the part of the configuration that decides how the resources on the host cluster look.
@@ -32,6 +37,10 @@ type tofuRenderConfig struct {
 	RunnerCredentialsEnv       string
 	RunnerCredentialsMountPath string
 	RunnerCredentialsFile      string
+	// ProviderConfigSecret is the optional name of a Secret with a provider.tf that declares the Nebius provider
+	// with the mounted credentials file. The Terraform resource injects it into the workspace (fileMappings).
+	// Without it the module has to declare the provider itself.
+	ProviderConfigSecret string
 	// OCIPullSecret and OCIProvider are optional and authenticate to the module repository.
 	OCIPullSecret string
 	OCIProvider   string
@@ -129,6 +138,15 @@ func (c tofuRenderConfig) terraform(spec *tofuClusterSpec) *unstructured.Unstruc
 		},
 	}
 	// "auto" approves every plan; for manual approval the field stays unset and the plan is approved on the resource.
+	if c.ProviderConfigSecret != "" {
+		s["fileMappings"] = []interface{}{
+			map[string]interface{}{
+				"secretRef": map[string]interface{}{"name": c.ProviderConfigSecret, "key": providerConfigKey},
+				"location":  "workspace",
+				"path":      providerConfigFile,
+			},
+		}
+	}
 	if spec.Approve == tofuApproveAuto {
 		s["approvePlan"] = "auto"
 	}

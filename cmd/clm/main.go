@@ -139,6 +139,7 @@ func main() {
 			RunnerCredentialsEnv:       cfg.ClusterCreationCredsEnv,
 			RunnerCredentialsMountPath: cfg.ClusterCreationCredsMountPath,
 			RunnerCredentialsFile:      cfg.ClusterCreationCredsFile,
+			ProviderConfigSecret:       cfg.ClusterCreationProviderSecret,
 			OCIPullSecret:              cfg.ClusterCreationOCIPullSecret,
 			OCIProvider:                cfg.ClusterCreationOCIProvider,
 			RunnerPodApplication:       cfg.ClusterCreationRunnerPodApp,
