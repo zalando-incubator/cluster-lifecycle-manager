@@ -128,8 +128,29 @@ func main() {
 
 	rootLogger := log.StandardLogger().WithFields(map[string]any{})
 
+	nebiusProvisioner := provisioner.NewNebiusProvisioner(secretDecrypter, cfg.AssumedRole, awsConfigOptions, cfg.NebiusCredentialsFile, cfg.DryRun)
+	if cfg.ClusterCreation {
+		err := nebiusProvisioner.(*provisioner.NebiusProvisioner).EnableClusterCreation(provisioner.ClusterCreationConfig{
+			HostKubeconfig:             cfg.ClusterCreationHostKubeconfig,
+			Namespace:                  cfg.ClusterCreationNamespace,
+			Name:                       cfg.ClusterCreationName,
+			RunnerServiceAccount:       cfg.ClusterCreationRunnerAccount,
+			RunnerCredentialsSecret:    cfg.ClusterCreationCredsSecret,
+			RunnerCredentialsEnv:       cfg.ClusterCreationCredsEnv,
+			RunnerCredentialsMountPath: cfg.ClusterCreationCredsMountPath,
+			RunnerCredentialsFile:      cfg.ClusterCreationCredsFile,
+			OCIPullSecret:              cfg.ClusterCreationOCIPullSecret,
+			OCIProvider:                cfg.ClusterCreationOCIProvider,
+			RunnerPodApplication:       cfg.ClusterCreationRunnerPodApp,
+			RunnerPodComponent:         cfg.ClusterCreationRunnerPodComp,
+		})
+		if err != nil {
+			log.Fatalf("Failed to enable Nebius cluster creation: %v", err)
+		}
+	}
+
 	provisioners := map[api.ProviderID]provisioner.Provisioner{
-		api.ZalandoNebiusProvider: provisioner.NewNebiusProvisioner(secretDecrypter, cfg.AssumedRole, awsConfigOptions, cfg.NebiusCredentialsFile, cfg.DryRun),
+		api.ZalandoNebiusProvider: nebiusProvisioner,
 		api.ZalandoAWSProvider: provisioner.NewZalandoAWSProvisioner(
 			clusterTokenSource,
 			secretDecrypter,
