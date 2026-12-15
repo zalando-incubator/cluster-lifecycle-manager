@@ -15,7 +15,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws/retry"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	log "github.com/sirupsen/logrus"
-	"github.com/zalando-incubator/cluster-lifecycle-manager/api"
 	"github.com/zalando-incubator/cluster-lifecycle-manager/channel"
 	"github.com/zalando-incubator/cluster-lifecycle-manager/config"
 	"github.com/zalando-incubator/cluster-lifecycle-manager/controller"
@@ -142,11 +141,6 @@ func main() {
 			ManageEtcdStack: cfg.ManageEtcdStack,
 		},
 	)
-	provisioners := map[api.ProviderID]provisioner.Provisioner{
-		api.ZalandoAWSProvider: p,
-		api.ZalandoEKSProvider: p,
-	}
-
 	configSource, err := setupConfigSource(cfg)
 	if err != nil {
 		log.Fatalf("Failed to setup channel config source: %v", err)
@@ -170,7 +164,7 @@ func main() {
 		ctrl := controller.New(
 			rootLogger,
 			clusterRegistry,
-			provisioners,
+			p,
 			configSource,
 			opts,
 		)
@@ -219,15 +213,6 @@ func main() {
 			}
 
 			cluster.ConfigItems[key] = decryptedValue
-		}
-
-		p, ok := provisioners[cluster.Provider]
-		if !ok {
-			log.Fatalf(
-				"Cluster %s: unknown provider %q",
-				cluster.ID,
-				cluster.Provider,
-			)
 		}
 
 		switch cmd {
