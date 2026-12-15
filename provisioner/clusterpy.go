@@ -138,8 +138,10 @@ func (p *clusterpyProvisioner) Provision(
 	logger.Infof("clusterpy: Prepare for provisioning cluster %s (%s)..", cluster.ID, cluster.LifecycleStatus)
 
 	isEKS := cluster.Provider == api.ZalandoEKSProvider
+	manageEtcdStack := p.manageEtcdStack && !isEKS
+	manageMasterNodes := !isEKS
 
-	infra, err := p.provisionInfrastructure(ctx, logger, awsAdapter, cluster, channelConfig, p.manageEtcdStack && !isEKS)
+	infra, err := p.provisionInfrastructure(ctx, logger, awsAdapter, cluster, channelConfig, manageEtcdStack)
 	if err != nil {
 		return err
 	}
@@ -153,7 +155,7 @@ func (p *clusterpyProvisioner) Provision(
 		}
 	}
 
-	return p.provisionCluster(ctx, logger, awsAdapter, p.clusterTokenSource(awsAdapter, cluster), cluster, channelConfig, infra, caData, !isEKS)
+	return p.provisionCluster(ctx, logger, awsAdapter, p.clusterTokenSource(awsAdapter, cluster), cluster, channelConfig, infra, caData, manageMasterNodes)
 }
 
 // Decommission decommissions a cluster provisioned in AWS.
