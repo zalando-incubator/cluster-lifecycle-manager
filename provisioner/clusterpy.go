@@ -137,7 +137,23 @@ func (p *clusterpyProvisioner) Provision(
 
 	logger.Infof("clusterpy: Prepare for provisioning cluster %s (%s)..", cluster.ID, cluster.LifecycleStatus)
 
-	return p.provision(ctx, logger, awsAdapter, p.clusterTokenSource(awsAdapter, cluster), cluster, channelConfig)
+	isEKS := cluster.Provider == api.ZalandoEKSProvider
+
+	infra, err := p.provisionInfrastructure(ctx, logger, awsAdapter, cluster, channelConfig, p.manageEtcdStack && !isEKS)
+	if err != nil {
+		return err
+	}
+
+	// EKS only knows its API server and CA after the cluster stack exists.
+	var caData []byte
+	if isEKS {
+		caData, err = p.discoverEKS(ctx, awsAdapter, cluster)
+		if err != nil {
+			return err
+		}
+	}
+
+	return p.provisionCluster(ctx, logger, awsAdapter, p.clusterTokenSource(awsAdapter, cluster), cluster, channelConfig, infra, caData, !isEKS)
 }
 
 // Decommission decommissions a cluster provisioned in AWS.
@@ -254,18 +270,30 @@ func (p *clusterpyProvisioner) propagateConfigItemsToNodePools(cluster *api.Clus
 	}
 }
 
-func (p *clusterpyProvisioner) provision(
+// clusterInfra is what provisionInfrastructure hands over to provisionCluster.
+type clusterInfra struct {
+	instanceTypes *awsUtils.InstanceTypes
+	values        map[string]interface{}
+	deletions     *deletions
+	cfDeletions   *cfDeletions
+	bucketName    string
+	azInfoNodes   *AZInfo
+}
+
+// provisionInfrastructure prepares and creates the AWS side of the cluster
+// (subnets, S3 bucket, optional etcd stack and the cluster stack).
+func (p *clusterpyProvisioner) provisionInfrastructure(
 	ctx context.Context,
 	logger *log.Entry,
 	awsAdapter *awsAdapter,
-	tokenSource oauth2.TokenSource,
 	cluster *api.Cluster,
 	channelConfig channel.Config,
-) error {
+	manageEtcdStack bool,
+) (*clusterInfra, error) {
 	// fetch instance data that will be used by all the render functions
 	instanceTypes, err := awsUtils.NewInstanceTypesFromAWS(ctx, awsAdapter.ec2Client)
 	if err != nil {
-		return fmt.Errorf("failed to fetch instance types from AWS")
+		return nil, fmt.Errorf("failed to fetch instance types from AWS")
 	}
 
 	err = p.applyDefaultsToManifests(
@@ -276,7 +304,7 @@ func (p *clusterpyProvisioner) provision(
 		instanceTypes,
 	)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	// get VPC information
@@ -285,28 +313,28 @@ func (p *clusterpyProvisioner) provision(
 	if !ok { // if vpcID is not defined, autodiscover it
 		vpc, err = awsAdapter.GetDefaultVPC(ctx)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		vpcID = aws.ToString(vpc.VpcId)
 		cluster.ConfigItems[vpcIDConfigItemKey] = vpcID
 	} else {
 		vpc, err = awsAdapter.GetVPC(ctx, vpcID)
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
 
 	if err = ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 
 	subnets, err := awsAdapter.GetSubnets(ctx, vpcID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	if err = ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 
 	subnets = filterSubnets(subnets, subnetNot(isCustomSubnet))
@@ -316,7 +344,7 @@ func (p *clusterpyProvisioner) provision(
 		ids := strings.Split(subnetIDs, ",")
 		subnets = filterSubnets(subnets, subnetIDIncluded(ids))
 		if len(subnets) != len(ids) {
-			return fmt.Errorf("invalid or unknown subnets; desired %v", ids)
+			return nil, fmt.Errorf("invalid or unknown subnets; desired %v", ids)
 		}
 	}
 
@@ -341,23 +369,23 @@ func (p *clusterpyProvisioner) provision(
 
 	apiURL, err := url.Parse(cluster.APIServerURL)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	// TODO: should this be done like this or via a config item?
 	hostedZone, err := util.GetHostedZone(cluster.APIServerURL)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	certificates, err := awsAdapter.GetCertificates(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	loadBalancerCert, err := certs.FindBestMatchingCertificate(certificates, apiURL.Host)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	vpcIPv6CIDRs := make([]string, 0, len(vpc.Ipv6CidrBlockAssociationSet))
@@ -382,25 +410,25 @@ func (p *clusterpyProvisioner) provision(
 	// this is the limit instead of a pod CIDR.
 	usablePercent, err := nodeSubnetsUsablePercent(cluster)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	maxNodes, err := azInfoNodes.MaxNodes(usablePercent)
 	if err != nil {
-		return fmt.Errorf("failed to calculate the max number of nodes of the node subnets: %w", err)
+		return nil, fmt.Errorf("failed to calculate the max number of nodes of the node subnets: %w", err)
 	}
 	values[nodeSubnetsMaxNodesKey] = maxNodes
 
 	// render the k8s deletions manifests to find out if they're valid
 	deletions, err := parseDeletions(channelConfig, cluster, values, awsAdapter, instanceTypes)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	// render the cf deletions stacks to find out if they're valid
 	cfDeletions, err := parseCFDeletions(channelConfig, cluster, values, awsAdapter, instanceTypes)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	// create S3 bucket with AWS account ID to ensure uniqueness across
@@ -408,55 +436,68 @@ func (p *clusterpyProvisioner) provision(
 	bucketName := fmt.Sprintf(clmCFBucketPattern, strings.TrimPrefix(cluster.InfrastructureAccount, "aws:"), cluster.Region)
 	err = awsAdapter.createS3Bucket(ctx, bucketName)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	// create or update the etcd stack
-	isEKS := cluster.Provider == api.ZalandoEKSProvider
-	manageEtcdStack := p.manageEtcdStack && !isEKS
-	manageMasterNodes := !isEKS
-
 	if manageEtcdStack {
 		etcdKMSKeyARN, err := awsAdapter.resolveKeyID(ctx, etcdKMSKeyAlias)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		values["etcd_kms_key_arn"] = etcdKMSKeyARN
 
 		err = createOrUpdateEtcdStack(ctx, logger, channelConfig, cluster, values, etcdKMSKeyARN, awsAdapter, bucketName, instanceTypes)
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
 
 	if err = ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 
 	outputs, err := createOrUpdateClusterStack(ctx, channelConfig, cluster, values, awsAdapter, bucketName, instanceTypes)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	values[clusterStackOutputKey] = outputs
 
 	if err = ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 
-	// EKS only knows its API server and CA after the cluster stack exists.
-	var caData []byte
-	if isEKS {
-		caData, err = p.discoverEKS(ctx, awsAdapter, cluster)
-		if err != nil {
-			return err
-		}
-	}
+	return &clusterInfra{
+		instanceTypes: instanceTypes,
+		values:        values,
+		deletions:     deletions,
+		cfDeletions:   cfDeletions,
+		bucketName:    bucketName,
+		azInfoNodes:   azInfoNodes,
+	}, nil
+}
+
+// provisionCluster applies manifests and node pools to a cluster whose
+// infrastructure exists and whose API server is reachable.
+func (p *clusterpyProvisioner) provisionCluster(
+	ctx context.Context,
+	logger *log.Entry,
+	awsAdapter *awsAdapter,
+	tokenSource oauth2.TokenSource,
+	cluster *api.Cluster,
+	channelConfig channel.Config,
+	infra *clusterInfra,
+	caData []byte,
+	manageMasterNodes bool,
+) error {
+	instanceTypes, values, deletions, cfDeletions, bucketName, azInfoNodes :=
+		infra.instanceTypes, infra.values, infra.deletions, infra.cfDeletions, infra.bucketName, infra.azInfoNodes
 
 	if err := cluster.InitOIDCProvider(); err != nil {
 		return err
 	}
 
-	err = applyCFManifests(ctx, logger, awsAdapter, channelConfig, cluster, values, bucketName)
+	err := applyCFManifests(ctx, logger, awsAdapter, channelConfig, cluster, values, bucketName)
 	if err != nil {
 		return err
 	}
