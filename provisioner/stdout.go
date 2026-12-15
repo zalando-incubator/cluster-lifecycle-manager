@@ -16,10 +16,6 @@ func NewStdoutProvisioner() Provisioner {
 	return &stdoutProvisioner{}
 }
 
-func (p *stdoutProvisioner) Supports(_ *api.Cluster) bool {
-	return true
-}
-
 // Provision mocks provisioning a cluster.
 func (p *stdoutProvisioner) Provision(
 	_ context.Context,

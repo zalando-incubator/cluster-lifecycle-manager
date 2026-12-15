@@ -157,18 +157,10 @@ func (c *Controller) refresh() error {
 func (c *Controller) dropUnsupported(clusters []*api.Cluster) []*api.Cluster {
 	result := make([]*api.Cluster, 0, len(clusters))
 	for _, cluster := range clusters {
-		supports := false
-		for _, provisioner := range c.provisioners {
-			if provisioner.Supports(cluster) {
-				supports = true
-				result = append(result, cluster)
-				break
-			}
-		}
-
-		if !supports {
+		if _, ok := c.provisioners[cluster.Provider]; ok {
+			result = append(result, cluster)
+		} else {
 			log.Debugf("Unsupported cluster: %s", cluster.ID)
-			continue
 		}
 	}
 	return result

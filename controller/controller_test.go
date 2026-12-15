@@ -27,10 +27,6 @@ var defaultLogger = log.WithFields(map[string]interface{}{})
 
 type mockProvisioner struct{}
 
-func (p *mockProvisioner) Supports(cluster *api.Cluster) bool {
-	return cluster.Provider == mockProvider
-}
-
 func (p *mockProvisioner) Provision(
 	_ context.Context,
 	_ *log.Entry,
@@ -46,10 +42,6 @@ func (p *mockProvisioner) Decommission(_ context.Context, _ *log.Entry, _ *api.C
 
 type mockErrProvisioner mockProvisioner
 
-func (p *mockErrProvisioner) Supports(_ *api.Cluster) bool {
-	return true
-}
-
 func (p *mockErrProvisioner) Provision(
 	_ context.Context,
 	_ *log.Entry,
@@ -64,10 +56,6 @@ func (p *mockErrProvisioner) Decommission(_ context.Context, _ *log.Entry, _ *ap
 }
 
 type mockErrCreateProvisioner struct{ *mockProvisioner }
-
-func (p *mockErrCreateProvisioner) Supports(_ *api.Cluster) bool {
-	return true
-}
 
 func (p *mockErrCreateProvisioner) Provision(
 	_ context.Context,
@@ -96,10 +84,6 @@ func (p *mockRestartProvisioner) Provision(
 type mockCountingErrProvisioner struct {
 	*mockProvisioner
 	attempt int
-}
-
-func (p *mockCountingErrProvisioner) Supports(_ *api.Cluster) bool {
-	return true
 }
 
 func (p *mockCountingErrProvisioner) Provision(
@@ -259,17 +243,6 @@ func TestProcessCluster(t *testing.T) {
 			channelSource: MockChannelSource(false, false),
 			options:       defaultOptions,
 			success:       true,
-		},
-		{
-			testcase: "lifecycle status requested, invalid provider",
-			registry: createMockRegistry(statusRequested, nil),
-			provisioners: map[api.ProviderID]provisioner.Provisioner{
-				otherMockProvider: &mockProvisioner{},
-			},
-
-			channelSource: MockChannelSource(false, false),
-			options:       defaultOptions,
-			success:       false,
 		},
 		{
 			testcase: "lifecycle status ready",

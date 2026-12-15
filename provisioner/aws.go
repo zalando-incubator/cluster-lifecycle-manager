@@ -113,7 +113,7 @@ type (
 
 	// awsInterface is an interface containing methods of an AWS Adapter.
 	//
-	// CreationHook uses this interface in the Execute method.
+	// discoverEKS uses this interface.
 	awsInterface interface {
 		GetEKSClusterDetails(ctx context.Context, cluster *api.Cluster) (*EKSClusterDetails, error)
 	}

@@ -12,12 +12,15 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	"github.com/aws/smithy-go"
 	log "github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/zalando-incubator/cluster-lifecycle-manager/api"
 	"github.com/zalando-incubator/cluster-lifecycle-manager/channel"
+	"github.com/zalando-incubator/cluster-lifecycle-manager/pkg/aws/eks"
 	"github.com/zalando-incubator/cluster-lifecycle-manager/pkg/kubernetes"
+	"github.com/zalando-incubator/cluster-lifecycle-manager/registry"
 	"golang.org/x/oauth2"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -530,20 +533,20 @@ func TestWaitForAPIServer(t *testing.T) {
 
 func TestProvisionDoesNotSupportProvider(t *testing.T) {
 	cluster := &api.Cluster{
-		Provider: "zalando-eks",
+		Provider: "unsupported",
 	}
 
-	p := ZalandoAWSProvisioner{}
+	p := clusterpyProvisioner{}
 	err := p.Provision(context.TODO(), nil, cluster, nil)
 	assert.Equal(t, ErrProviderNotSupported, err)
 }
 
 func TestDecommissionDoesNotSupportProvider(t *testing.T) {
 	cluster := &api.Cluster{
-		Provider: "zalando-eks",
+		Provider: "unsupported",
 	}
 
-	p := ZalandoAWSProvisioner{}
+	p := clusterpyProvisioner{}
 	err := p.Decommission(context.TODO(), nil, cluster)
 	assert.Equal(t, ErrProviderNotSupported, err)
 }
@@ -653,4 +656,105 @@ func TestNodeSubnetsUsablePercent(t *testing.T) {
 			require.EqualValues(t, tc.expected, percent)
 		})
 	}
+}
+
+type (
+	mockAWSAdapter struct{}
+	mockRegistry   struct{}
+)
+
+func (m *mockAWSAdapter) GetEKSClusterDetails(_ context.Context, _ *api.Cluster) (*EKSClusterDetails, error) {
+	return &EKSClusterDetails{
+		Endpoint:             "https://api.cluster.local",
+		CertificateAuthority: "YmxhaA==",
+		OIDCIssuerURL:        "https://oidc.provider.local/id/foo",
+	}, nil
+}
+
+func (r *mockRegistry) ListClusters(_ registry.Filter) (
+	[]*api.Cluster,
+	error,
+) {
+	return []*api.Cluster{}, nil
+}
+
+func (r *mockRegistry) UpdateLifecycleStatus(_ *api.Cluster) error {
+	return nil
+}
+
+func (r *mockRegistry) UpdateConfigItems(_ *api.Cluster, _ map[string]string) error {
+	return nil
+}
+
+func TestDiscoverEKS(t *testing.T) {
+	cluster := &api.Cluster{}
+	p := &clusterpyProvisioner{registry: &mockRegistry{}}
+
+	caData, err := p.discoverEKS(context.Background(), &mockAWSAdapter{}, cluster)
+
+	require.NoError(t, err)
+	require.Equal(t, []byte("blah"), caData)
+	require.Equal(t, "https://api.cluster.local", cluster.APIServerURL)
+}
+
+func TestClusterTokenSource(t *testing.T) {
+	injected := oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "injected"})
+	p := &clusterpyProvisioner{tokenSource: injected}
+	adapter := &awsAdapter{}
+
+	ts := p.clusterTokenSource(adapter, &api.Cluster{Provider: api.ZalandoAWSProvider})
+	assert.Equal(t, injected, ts)
+
+	ts = p.clusterTokenSource(adapter, &api.Cluster{Provider: api.ZalandoEKSProvider, Alias: "foo"})
+	assert.IsType(t, &eks.TokenSource{}, ts)
+}
+
+func TestIsEKSClusterNotFound(t *testing.T) {
+	apiErr := func(code, msg string) error {
+		return &smithy.GenericAPIError{Code: code, Message: msg}
+	}
+	for _, tc := range []struct {
+		name     string
+		err      error
+		expected bool
+	}{
+		{"nil", nil, false},
+		{"not an API error", errors.New("boom"), false},
+		{"cluster not found", apiErr("ResourceNotFoundException", "No cluster found for name: foo."), true},
+		{"wrapped cluster not found", fmt.Errorf("wrapped: %w", apiErr("ResourceNotFoundException", "No cluster found for name: foo.")), true},
+		{"other not found", apiErr("ResourceNotFoundException", "No nodegroup found"), false},
+		{"other code", apiErr("AccessDenied", "No cluster found for name: foo."), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.expected, isEKSClusterNotFound(tc.err))
+		})
+	}
+}
+
+type stubEKSAdapter struct {
+	details *EKSClusterDetails
+	err     error
+}
+
+func (s *stubEKSAdapter) GetEKSClusterDetails(_ context.Context, _ *api.Cluster) (*EKSClusterDetails, error) {
+	return s.details, s.err
+}
+
+func TestLookupEKSCluster(t *testing.T) {
+	details := &EKSClusterDetails{Endpoint: "https://api", CertificateAuthority: "YmxhaA=="}
+
+	got, caData, err := lookupEKSCluster(context.Background(), &stubEKSAdapter{details: details}, &api.Cluster{})
+	require.NoError(t, err)
+	assert.Equal(t, details, got)
+	assert.Equal(t, []byte("blah"), caData)
+
+	// adapter error is returned unchanged so callers can inspect it
+	boom := errors.New("boom")
+	_, _, err = lookupEKSCluster(context.Background(), &stubEKSAdapter{err: boom}, &api.Cluster{})
+	assert.Equal(t, boom, err)
+
+	// CA that isn't valid base64
+	bad := &EKSClusterDetails{CertificateAuthority: "!!!"}
+	_, _, err = lookupEKSCluster(context.Background(), &stubEKSAdapter{details: bad}, &api.Cluster{})
+	assert.Error(t, err)
 }

@@ -128,32 +128,23 @@ func main() {
 
 	rootLogger := log.StandardLogger().WithFields(map[string]any{})
 
+	p := provisioner.New(
+		clusterTokenSource,
+		secretDecrypter,
+		cfg.AssumedRole,
+		awsConfigOptions,
+		clusterRegistry,
+		&provisioner.Options{
+			DryRun:          cfg.DryRun,
+			ApplyOnly:       cfg.ApplyOnly,
+			UpdateStrategy:  cfg.UpdateStrategy,
+			RemoveVolumes:   cfg.RemoveVolumes,
+			ManageEtcdStack: cfg.ManageEtcdStack,
+		},
+	)
 	provisioners := map[api.ProviderID]provisioner.Provisioner{
-		api.ZalandoAWSProvider: provisioner.NewZalandoAWSProvisioner(
-			clusterTokenSource,
-			secretDecrypter,
-			cfg.AssumedRole,
-			awsConfigOptions,
-			&provisioner.Options{
-				DryRun:          cfg.DryRun,
-				ApplyOnly:       cfg.ApplyOnly,
-				UpdateStrategy:  cfg.UpdateStrategy,
-				RemoveVolumes:   cfg.RemoveVolumes,
-				ManageEtcdStack: cfg.ManageEtcdStack,
-			},
-		),
-		api.ZalandoEKSProvider: provisioner.NewZalandoEKSProvisioner(
-			secretDecrypter,
-			cfg.AssumedRole,
-			awsConfigOptions,
-			&provisioner.Options{
-				DryRun:         cfg.DryRun,
-				ApplyOnly:      cfg.ApplyOnly,
-				UpdateStrategy: cfg.UpdateStrategy,
-				RemoveVolumes:  cfg.RemoveVolumes,
-				Hook:           provisioner.NewZalandoEKSCreationHook(clusterRegistry),
-			},
-		),
+		api.ZalandoAWSProvider: p,
+		api.ZalandoEKSProvider: p,
 	}
 
 	configSource, err := setupConfigSource(cfg)
