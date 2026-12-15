@@ -21,12 +21,6 @@ type NebiusProvisioner struct {
 	clusterCreator  *tofuClusterCreator
 }
 
-// WithClusterCreation enables the creation of clusters through tofu-controller on the host cluster.
-func (p *NebiusProvisioner) WithClusterCreation(client hostClient, config tofuRenderConfig) *NebiusProvisioner {
-	p.clusterCreator = newTofuClusterCreator(client, config)
-	return p
-}
-
 // NewNebiusProvisioner uses Nebius credentials when available, or the current kubeconfig context otherwise.
 func NewNebiusProvisioner(secretDecrypter decrypter.Decrypter, assumedRole string, awsConfigOptions []func(*awsconfig.LoadOptions) error, credentialsFile string, dryRun bool) Provisioner {
 	// setupAWSAdapter appends a per-cluster region; do not share spare capacity

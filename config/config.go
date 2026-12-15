@@ -55,27 +55,40 @@ type LifecycleManagerConfig struct {
 	SSHPrivateKeyFile     string
 	CredentialsDir        string
 	NebiusCredentialsFile string
-	// ClusterCreation enables the creation of Nebius clusters through tofu-controller on the host cluster.
-	ClusterCreation               bool
-	ClusterCreationHostKubeconfig string
-	ClusterCreationNamespace      string
-	ClusterCreationName           string
-	ClusterCreationRunnerAccount  string
-	ClusterCreationCredsSecret    string
-	ClusterCreationCredsEnv       string
-	ClusterCreationCredsMountPath string
-	ClusterCreationCredsFile      string
-	ClusterCreationOCIPullSecret  string
-	ClusterCreationProviderSecret string
-	ClusterCreationOCIProvider    string
-	ClusterCreationRunnerPodApp   string
-	ClusterCreationRunnerPodComp  string
-	ApplyOnly                     bool
-	AwsMaxRetries                 int
-	AwsMaxRetryInterval           time.Duration
-	UpdateStrategy                UpdateStrategy
-	RemoveVolumes                 bool
-	ManageEtcdStack               bool
+	NebiusClusterCreation NebiusClusterCreation
+	ApplyOnly             bool
+	AwsMaxRetries         int
+	AwsMaxRetryInterval   time.Duration
+	UpdateStrategy        UpdateStrategy
+	RemoveVolumes         bool
+	ManageEtcdStack       bool
+}
+
+// NebiusClusterCreation configures the creation of Nebius clusters through tofu-controller on the host cluster.
+type NebiusClusterCreation struct {
+	Enabled bool
+	// HostKubeconfig is the kubeconfig of the host cluster. Empty means in-cluster configuration.
+	HostKubeconfig string
+	// Namespace of the created resources on the host cluster.
+	Namespace string
+	// Name is the component name, used for labels and as field manager.
+	Name string
+	// RunnerServiceAccount is the service account of the runner pods.
+	RunnerServiceAccount string
+	// CredentialsSecret holds the credentials file that is mounted into the runner pods at CredentialsMountPath,
+	// and CredentialsEnv is the environment variable that points to it.
+	CredentialsSecret    string
+	CredentialsEnv       string
+	CredentialsMountPath string
+	CredentialsFile      string
+	// ProviderConfigSecret optionally holds a provider.tf that is injected into the runner workspace.
+	ProviderConfigSecret string
+	// OCIPullSecret and OCIProvider optionally authenticate to the module repository.
+	OCIPullSecret string
+	OCIProvider   string
+	// RunnerPodApplication and RunnerPodComponent label the runner pods. The component defaults to Name.
+	RunnerPodApplication string
+	RunnerPodComponent   string
 }
 
 // UpdateStrategy defines the default update strategy configured for the
@@ -120,20 +133,21 @@ func (cfg *LifecycleManagerConfig) ParseFlags() string {
 	kingpin.Flag("ssh-private-key-path", "Path to SSH private key used when pulling from a private git repository.").Envar("SSH_PRIVATE_KEY_PATH").StringVar(&cfg.SSHPrivateKeyFile)
 	kingpin.Flag("credentials-dir", "Path to OAuth credentials").Envar("CREDENTIALS_DIR").Default(defaultCredentialsDir).StringVar(&cfg.CredentialsDir)
 	kingpin.Flag("nebius-credentials-file", "Path to Nebius service account credentials JSON; if unset, use the current kubeconfig context.").StringVar(&cfg.NebiusCredentialsFile)
-	kingpin.Flag("nebius-cluster-creation", "Create Nebius clusters with the config item cluster_creation=tofu-controller through tofu-controller on the host cluster.").BoolVar(&cfg.ClusterCreation)
-	kingpin.Flag("nebius-cluster-creation-host-kubeconfig", "Path to the kubeconfig of the host cluster that runs tofu-controller. Defaults to in-cluster configuration.").Envar("HOST_KUBECONFIG").StringVar(&cfg.ClusterCreationHostKubeconfig)
-	kingpin.Flag("nebius-cluster-creation-namespace", "Host cluster namespace for the resources that create clusters.").Default("flux-system").StringVar(&cfg.ClusterCreationNamespace)
-	kingpin.Flag("nebius-cluster-creation-name", "Component name, used for labels and as field manager on the host cluster.").Default("clm").StringVar(&cfg.ClusterCreationName)
-	kingpin.Flag("nebius-runner-service-account", "Service account of the OpenTofu runner pods.").Default("tofu-runner").StringVar(&cfg.ClusterCreationRunnerAccount)
-	kingpin.Flag("nebius-runner-credentials-secret", "Secret with the Nebius credentials file mounted into the runner pods.").Default("nebius-service-account").StringVar(&cfg.ClusterCreationCredsSecret)
-	kingpin.Flag("nebius-runner-credentials-env", "Environment variable that points the runner to the credentials file.").Default("NEBIUS_CREDENTIALS_FILE").StringVar(&cfg.ClusterCreationCredsEnv)
-	kingpin.Flag("nebius-runner-credentials-mount-path", "Directory the credentials are mounted at in the runner pods.").Default("/var/run/secrets/nebius").StringVar(&cfg.ClusterCreationCredsMountPath)
-	kingpin.Flag("nebius-runner-credentials-file", "File name of the credentials in the credentials Secret.").Default("credentials.json").StringVar(&cfg.ClusterCreationCredsFile)
-	kingpin.Flag("nebius-module-pull-secret", "Optional Secret with registry credentials for the cluster module repository.").StringVar(&cfg.ClusterCreationOCIPullSecret)
-	kingpin.Flag("nebius-provider-config-secret", "Optional Secret with a provider.tf that declares the Nebius provider with the mounted credentials file. Injected into the workspace of the runner.").StringVar(&cfg.ClusterCreationProviderSecret)
-	kingpin.Flag("nebius-module-oci-provider", "Flux provider used to authenticate to the module repository.").EnumVar(&cfg.ClusterCreationOCIProvider, "", "generic", "aws", "azure", "gcp")
-	kingpin.Flag("nebius-runner-pod-application", "Value of the application label of the runner pods.").Default("kubernetes").StringVar(&cfg.ClusterCreationRunnerPodApp)
-	kingpin.Flag("nebius-runner-pod-component", "Value of the component label of the runner pods. Defaults to the component name.").StringVar(&cfg.ClusterCreationRunnerPodComp)
+	nc := &cfg.NebiusClusterCreation
+	kingpin.Flag("nebius-cluster-creation", "Create Nebius clusters with the config item cluster_creation=tofu-controller through tofu-controller on the host cluster.").BoolVar(&nc.Enabled)
+	kingpin.Flag("nebius-cluster-creation-host-kubeconfig", "Path to the kubeconfig of the host cluster that runs tofu-controller. Defaults to in-cluster configuration.").Envar("HOST_KUBECONFIG").StringVar(&nc.HostKubeconfig)
+	kingpin.Flag("nebius-cluster-creation-namespace", "Host cluster namespace for the resources that create clusters.").Default("flux-system").StringVar(&nc.Namespace)
+	kingpin.Flag("nebius-cluster-creation-name", "Component name, used for labels and as field manager on the host cluster.").Default("clm").StringVar(&nc.Name)
+	kingpin.Flag("nebius-runner-service-account", "Service account of the OpenTofu runner pods.").Default("tofu-runner").StringVar(&nc.RunnerServiceAccount)
+	kingpin.Flag("nebius-runner-credentials-secret", "Secret with the Nebius credentials file mounted into the runner pods.").Default("nebius-service-account").StringVar(&nc.CredentialsSecret)
+	kingpin.Flag("nebius-runner-credentials-env", "Environment variable that points the runner to the credentials file.").Default("NEBIUS_CREDENTIALS_FILE").StringVar(&nc.CredentialsEnv)
+	kingpin.Flag("nebius-runner-credentials-mount-path", "Directory the credentials are mounted at in the runner pods.").Default("/var/run/secrets/nebius").StringVar(&nc.CredentialsMountPath)
+	kingpin.Flag("nebius-runner-credentials-file", "File name of the credentials in the credentials Secret.").Default("credentials.json").StringVar(&nc.CredentialsFile)
+	kingpin.Flag("nebius-provider-config-secret", "Optional Secret with a provider.tf that declares the Nebius provider with the mounted credentials file. Injected into the workspace of the runner.").StringVar(&nc.ProviderConfigSecret)
+	kingpin.Flag("nebius-module-pull-secret", "Optional Secret with registry credentials for the cluster module repository.").StringVar(&nc.OCIPullSecret)
+	kingpin.Flag("nebius-module-oci-provider", "Flux provider used to authenticate to the module repository.").EnumVar(&nc.OCIProvider, "", "generic", "aws", "azure", "gcp")
+	kingpin.Flag("nebius-runner-pod-application", "Value of the application label of the runner pods.").Default("kubernetes").StringVar(&nc.RunnerPodApplication)
+	kingpin.Flag("nebius-runner-pod-component", "Value of the component label of the runner pods. Defaults to the component name.").StringVar(&nc.RunnerPodComponent)
 	kingpin.Flag("apply-only", "Enable apply only mode which will only apply CloudFormation stacks and manifests, but not do any rolling of nodes.").BoolVar(&cfg.ApplyOnly)
 	kingpin.Flag("aws-max-retries", "Maximum number of retries for AWS SDK requests.").Default(defaultAwsMaxRetries).IntVar(&cfg.AwsMaxRetries)
 	kingpin.Flag("aws-max-retry-interval", "Maximum interval between retries for AWS SDK requests.").Default(defaultAwsMaxRetryInterval).DurationVar(&cfg.AwsMaxRetryInterval)

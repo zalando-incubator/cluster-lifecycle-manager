@@ -9,6 +9,10 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/clientcmd"
+
+	"github.com/zalando-incubator/cluster-lifecycle-manager/config"
 )
 
 // hostClient is the part of the Kubernetes API of the host cluster that cluster creation needs. It exists so tests
@@ -18,7 +22,7 @@ type hostClient interface {
 	Get(ctx context.Context, gvr schema.GroupVersionResource, namespace, name string) (*unstructured.Unstructured, error)
 	// Apply applies the object with server-side apply, forcing conflicts with other field managers on the fields it
 	// sets. Applying an unchanged object changes nothing.
-	Apply(ctx context.Context, obj *unstructured.Unstructured) error
+	Apply(ctx context.Context, gvr schema.GroupVersionResource, obj *unstructured.Unstructured) error
 }
 
 var (
@@ -27,24 +31,9 @@ var (
 	gvrTerraform     = schema.GroupVersionResource{Group: "infra.contrib.fluxcd.io", Version: "v1alpha2", Resource: "terraforms"}
 )
 
-func hostGVRFor(obj *unstructured.Unstructured) (schema.GroupVersionResource, error) {
-	switch obj.GetAPIVersion() + "/" + obj.GetKind() {
-	case "source.toolkit.fluxcd.io/v1/OCIRepository":
-		return gvrOCIRepository, nil
-	case "infra.contrib.fluxcd.io/v1alpha2/Terraform":
-		return gvrTerraform, nil
-	}
-	return schema.GroupVersionResource{}, fmt.Errorf("unsupported kind %s %s", obj.GetAPIVersion(), obj.GetKind())
-}
-
 type dynamicHostClient struct {
 	client       dynamic.Interface
 	fieldManager string
-}
-
-// newDynamicHostClient returns a hostClient on top of a dynamic Kubernetes client.
-func newDynamicHostClient(client dynamic.Interface, fieldManager string) hostClient {
-	return &dynamicHostClient{client: client, fieldManager: fieldManager}
 }
 
 func (c *dynamicHostClient) Get(ctx context.Context, gvr schema.GroupVersionResource, namespace, name string) (*unstructured.Unstructured, error) {
@@ -55,15 +44,41 @@ func (c *dynamicHostClient) Get(ctx context.Context, gvr schema.GroupVersionReso
 	return obj, err
 }
 
-func (c *dynamicHostClient) Apply(ctx context.Context, obj *unstructured.Unstructured) error {
-	gvr, err := hostGVRFor(obj)
-	if err != nil {
-		return err
-	}
-	_, err = c.client.Resource(gvr).Namespace(obj.GetNamespace()).Apply(ctx, obj.GetName(), obj,
+func (c *dynamicHostClient) Apply(ctx context.Context, gvr schema.GroupVersionResource, obj *unstructured.Unstructured) error {
+	_, err := c.client.Resource(gvr).Namespace(obj.GetNamespace()).Apply(ctx, obj.GetName(), obj,
 		metav1.ApplyOptions{FieldManager: c.fieldManager, Force: true})
 	if err != nil {
 		return fmt.Errorf("apply %s %s: %w", obj.GetKind(), obj.GetName(), err)
 	}
 	return nil
+}
+
+// EnableClusterCreation lets the provisioner create clusters with the config item cluster_creation set to
+// tofu-controller. It talks to the host cluster only.
+func (p *NebiusProvisioner) EnableClusterCreation(cfg config.NebiusClusterCreation) error {
+	restConfig, err := hostRESTConfig(cfg.HostKubeconfig)
+	if err != nil {
+		return err
+	}
+	client, err := dynamic.NewForConfig(restConfig)
+	if err != nil {
+		return fmt.Errorf("create client of the host cluster: %w", err)
+	}
+	p.clusterCreator = newTofuClusterCreator(&dynamicHostClient{client: client, fieldManager: cfg.Name}, tofuRenderer{cfg})
+	return nil
+}
+
+func hostRESTConfig(kubeconfig string) (*rest.Config, error) {
+	if kubeconfig == "" {
+		cfg, err := rest.InClusterConfig()
+		if err != nil {
+			return nil, fmt.Errorf("in-cluster configuration of the host cluster: %w", err)
+		}
+		return cfg, nil
+	}
+	cfg, err := clientcmd.BuildConfigFromFlags("", kubeconfig)
+	if err != nil {
+		return nil, fmt.Errorf("load kubeconfig of the host cluster %s: %w", kubeconfig, err)
+	}
+	return cfg, nil
 }

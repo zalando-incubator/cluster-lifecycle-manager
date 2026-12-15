@@ -20,8 +20,8 @@ const (
 
 const (
 	tofuReasonNoProgress = "NoProgress"
-	// tofuDefaultStuckAfter is how long a not yet finished state may last before it is reported as no progress.
-	tofuDefaultStuckAfter = 15 * time.Minute
+	// tofuStuckAfter is how long a not yet finished state may last before it is reported as no progress.
+	tofuStuckAfter = 15 * time.Minute
 )
 
 // tofuStatus is the derived state of the Terraform resource of a cluster.
@@ -47,7 +47,6 @@ type tofuStatusInput struct {
 	OutputsReady bool
 	Approve      string
 	Now          time.Time
-	StuckAfter   time.Duration
 }
 
 type tofuCondition struct {
@@ -95,9 +94,6 @@ func tofuFailed(c tofuCondition) tofuStatus {
 // The Ready condition alone is not enough: it stays Unknown while the runner pod cannot start, and it can be
 // Unknown while apply and outputs have already succeeded. Apply and Output decide whether the cluster exists.
 func deriveTofuStatus(in tofuStatusInput) tofuStatus {
-	if in.StuckAfter <= 0 {
-		in.StuckAfter = tofuDefaultStuckAfter
-	}
 	if in.Terraform == nil {
 		return tofuStatus{Phase: tofuPhasePending, Message: "Terraform resource does not exist yet"}
 	}
@@ -150,7 +146,7 @@ func (in tofuStatusInput) noProgress(st tofuStatus, ready tofuCondition) tofuSta
 	if ready.LastTransition.IsZero() || in.Now.IsZero() {
 		return st
 	}
-	if age := in.Now.Sub(ready.LastTransition); age > in.StuckAfter {
+	if age := in.Now.Sub(ready.LastTransition); age > tofuStuckAfter {
 		st.Message = fmt.Sprintf("no progress for %s: %s", age.Truncate(time.Minute), st.Message)
 		st.Reason = tofuReasonNoProgress
 	}

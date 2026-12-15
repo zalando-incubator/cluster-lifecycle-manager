@@ -62,10 +62,7 @@ func parseTofuClusterSpec(cluster *api.Cluster) (*tofuClusterSpec, error) {
 	}
 
 	var problems []string
-	for key, value := range map[string]string{
-		ConfigItemProvisionModuleRepo: spec.ModuleRepo,
-		ConfigItemProvisionModuleRef:  spec.ModuleRef,
-	} {
+	for key, value := range map[string]string{ConfigItemProvisionModuleRepo: spec.ModuleRepo, ConfigItemProvisionModuleRef: spec.ModuleRef} {
 		if value == "" {
 			problems = append(problems, fmt.Sprintf("missing required config item %q", key))
 		}
@@ -92,11 +89,10 @@ func parseTofuClusterSpec(cluster *api.Cluster) (*tofuClusterSpec, error) {
 		}
 	}
 
-	// Encrypted values are not supported yet: refuse them instead of passing the ciphertext on as the value.
-	for key, value := range items {
-		if strings.HasPrefix(strings.TrimSpace(value), decrypter.AWSKMSSecretPrefix) {
-			problems = append(problems, fmt.Sprintf("config item %q is encrypted, which is not supported for the cluster module", key))
-		}
+	// CLM decrypts config items only after the cluster is created, so an encrypted module variable would reach
+	// OpenTofu as ciphertext. Other encrypted config items of the cluster are not passed on and are fine.
+	if strings.Contains(items[ConfigItemProvisionVars], decrypter.AWSKMSSecretPrefix) {
+		problems = append(problems, fmt.Sprintf("config item %q contains an encrypted value, which is not supported", ConfigItemProvisionVars))
 	}
 
 	if len(problems) > 0 {
@@ -123,25 +119,11 @@ func (s *tofuClusterSpec) terraformVars() []interface{} {
 
 // parseYAMLMap parses a YAML map. An empty value is an empty map.
 func parseYAMLMap(value string) (map[string]interface{}, error) {
-	if strings.TrimSpace(value) == "" {
-		return map[string]interface{}{}, nil
-	}
-	var parsed interface{}
+	var parsed map[string]interface{}
 	if err := yaml.UnmarshalStrict([]byte(value), &parsed); err != nil {
-		return nil, fmt.Errorf("invalid YAML: %s", shortYAMLError(err))
+		return nil, fmt.Errorf("must be a YAML map: %s", shortYAMLError(err))
 	}
-	switch v := parsed.(type) {
-	case nil:
-		return map[string]interface{}{}, nil
-	case map[string]interface{}:
-		return v, nil
-	case []interface{}:
-		return nil, fmt.Errorf("must be a YAML map, got a list")
-	case string:
-		return nil, fmt.Errorf("must be a YAML map, got a string")
-	default:
-		return nil, fmt.Errorf("must be a YAML map, got %T", v)
-	}
+	return parsed, nil
 }
 
 // shortYAMLError removes the wrapping the YAML library adds to its errors.

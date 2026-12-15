@@ -33,14 +33,14 @@ type tofuClusterOutputs struct {
 // tofuClusterCreator creates a cluster with the Terraform resource of tofu-controller on the host cluster.
 type tofuClusterCreator struct {
 	client hostClient
-	config tofuRenderConfig
+	config tofuRenderer
 	// pollInterval and maxWait are fields so tests do not have to wait.
 	pollInterval time.Duration
 	maxWait      time.Duration
 	now          func() time.Time
 }
 
-func newTofuClusterCreator(client hostClient, config tofuRenderConfig) *tofuClusterCreator {
+func newTofuClusterCreator(client hostClient, config tofuRenderer) *tofuClusterCreator {
 	return &tofuClusterCreator{client: client, config: config, pollInterval: tofuPollInterval, maxWait: tofuMaxWait, now: time.Now}
 }
 
@@ -56,7 +56,10 @@ func (c *tofuClusterCreator) Create(ctx context.Context, logger *log.Entry, clus
 	}
 
 	n := tofuResourceNames(spec)
-	if err := c.apply(ctx, c.config.source(spec), c.config.terraform(spec)); err != nil {
+	if err := c.client.Apply(ctx, gvrOCIRepository, c.config.source(spec)); err != nil {
+		return nil, err
+	}
+	if err := c.client.Apply(ctx, gvrTerraform, c.config.terraform(spec)); err != nil {
 		return nil, err
 	}
 
@@ -87,15 +90,6 @@ func (c *tofuClusterCreator) Create(ctx context.Context, logger *log.Entry, clus
 		case <-time.After(c.pollInterval):
 		}
 	}
-}
-
-func (c *tofuClusterCreator) apply(ctx context.Context, objs ...*unstructured.Unstructured) error {
-	for _, obj := range objs {
-		if err := c.client.Apply(ctx, obj); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // observe reads the Terraform resource, its source and the outputs Secret and derives the status.
@@ -130,35 +124,22 @@ func (c *tofuClusterCreator) observe(ctx context.Context, spec *tofuClusterSpec,
 
 // readTofuOutputs reads the outputs of the module from the Secret written by tofu-controller.
 func readTofuOutputs(secret *unstructured.Unstructured) *tofuClusterOutputs {
-	value := func(key string) string {
-		v, _ := secretValue(secret, key)
-		return v
-	}
 	return &tofuClusterOutputs{
-		ClusterID:  value(tofuOutputClusterID),
-		Endpoint:   value(tofuOutputEndpoint),
-		CA:         value(tofuOutputCACertificate),
-		OIDCIssuer: value(tofuOutputOIDCIssuer),
+		ClusterID:  secretValue(secret, tofuOutputClusterID),
+		Endpoint:   secretValue(secret, tofuOutputEndpoint),
+		CA:         secretValue(secret, tofuOutputCACertificate),
+		OIDCIssuer: secretValue(secret, tofuOutputOIDCIssuer),
 	}
 }
 
-// secretValue returns the decoded value of a key of a Secret object.
-func secretValue(secret *unstructured.Unstructured, key string) (string, bool) {
-	if data, ok := secret.Object["data"].(map[string]interface{}); ok {
-		if v, ok := data[key].(string); ok {
-			decoded, err := base64.StdEncoding.DecodeString(v)
-			if err != nil {
-				return "", false
-			}
-			return strings.TrimSpace(string(decoded)), true
-		}
+// secretValue returns the decoded value of a key of a Secret read from the API, or "" if it is missing.
+func secretValue(secret *unstructured.Unstructured, key string) string {
+	encoded, _, _ := unstructured.NestedString(secret.Object, "data", key)
+	decoded, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return ""
 	}
-	if data, ok := secret.Object["stringData"].(map[string]interface{}); ok {
-		if v, ok := data[key].(string); ok {
-			return strings.TrimSpace(v), true
-		}
-	}
-	return "", false
+	return strings.TrimSpace(string(decoded))
 }
 
 // applyTo fills the cluster from the outputs of the module, so the rest of CLM works on it.

@@ -11,6 +11,7 @@ import (
 	log "github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/require"
 	"github.com/zalando-incubator/cluster-lifecycle-manager/api"
+	"github.com/zalando-incubator/cluster-lifecycle-manager/config"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 )
@@ -36,13 +37,9 @@ func (h *fakeHost) Get(_ context.Context, gvr schema.GroupVersionResource, ns, n
 	return h.objects[key(gvr, ns, name)], nil
 }
 
-func (h *fakeHost) Apply(_ context.Context, obj *unstructured.Unstructured) error {
+func (h *fakeHost) Apply(_ context.Context, gvr schema.GroupVersionResource, obj *unstructured.Unstructured) error {
 	if h.applyErr != nil {
 		return h.applyErr
-	}
-	gvr, err := hostGVRFor(obj)
-	if err != nil {
-		return err
 	}
 	h.mu.Lock()
 	k := key(gvr, obj.GetNamespace(), obj.GetName())
@@ -89,18 +86,17 @@ func outputsSecret(ns, name string, kv map[string]string) *unstructured.Unstruct
 	}}
 }
 
-func testRenderConfig() tofuRenderConfig {
-	return tofuRenderConfig{
-		Namespace:                  "flux-system",
-		Name:                       "clm",
-		RunnerServiceAccount:       "tofu-runner",
-		RunnerCredentialsSecret:    "nebius-service-account",
-		RunnerCredentialsEnv:       "NEBIUS_CREDENTIALS_FILE",
-		RunnerCredentialsMountPath: "/var/run/secrets/nebius",
-		RunnerCredentialsFile:      "credentials.json",
-		RunnerPodApplication:       "kubernetes",
-		RunnerPodComponent:         "clm",
-	}
+func testRenderConfig() tofuRenderer {
+	return tofuRenderer{config.NebiusClusterCreation{
+		Namespace:            "flux-system",
+		Name:                 "clm",
+		RunnerServiceAccount: "tofu-runner",
+		CredentialsSecret:    "nebius-service-account",
+		CredentialsEnv:       "NEBIUS_CREDENTIALS_FILE",
+		CredentialsMountPath: "/var/run/secrets/nebius",
+		CredentialsFile:      "credentials.json",
+		RunnerPodApplication: "kubernetes",
+	}}
 }
 
 func testCluster() *api.Cluster {
@@ -164,11 +160,28 @@ func TestParseTofuClusterSpec(t *testing.T) {
 		require.ErrorContains(t, err, "not a valid variable name")
 	})
 
-	t.Run("encrypted values are refused", func(t *testing.T) {
+	t.Run("encrypted module variable is refused", func(t *testing.T) {
+		cluster := testCluster()
+		cluster.ConfigItems[ConfigItemProvisionVars] = "token: aws:kms:AQICAH...\n"
+		_, err := parseTofuClusterSpec(cluster)
+		require.ErrorContains(t, err, "encrypted")
+	})
+
+	t.Run("other encrypted config items of the cluster are fine", func(t *testing.T) {
 		cluster := testCluster()
 		cluster.ConfigItems["some_secret"] = "aws:kms:AQICAH..."
 		_, err := parseTofuClusterSpec(cluster)
-		require.ErrorContains(t, err, "encrypted")
+		require.NoError(t, err)
+	})
+
+	t.Run("empty and null variables are an empty map", func(t *testing.T) {
+		for _, in := range []string{"", "null", "  \n"} {
+			cluster := testCluster()
+			cluster.ConfigItems[ConfigItemProvisionVars] = in
+			spec, err := parseTofuClusterSpec(cluster)
+			require.NoError(t, err, in)
+			require.Empty(t, spec.terraformVars())
+		}
 	})
 }
 

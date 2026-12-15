@@ -1,10 +1,13 @@
 package provisioner
 
 import (
+	"cmp"
 	"fmt"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/util/validation"
+
+	"github.com/zalando-incubator/cluster-lifecycle-manager/config"
 )
 
 const (
@@ -24,30 +27,9 @@ const (
 	providerConfigFile = "platform-provider.tf"
 )
 
-// tofuRenderConfig is the part of the configuration that decides how the resources on the host cluster look.
-type tofuRenderConfig struct {
-	// Namespace of all created resources on the host cluster.
-	Namespace string
-	// Name is the component name, used for labels and as field manager.
-	Name string
-	// RunnerServiceAccount is the service account of the Terraform runner pods.
-	RunnerServiceAccount string
-	// RunnerCredentialsSecret holds the provider credentials file that is mounted into the runner pods.
-	RunnerCredentialsSecret    string
-	RunnerCredentialsEnv       string
-	RunnerCredentialsMountPath string
-	RunnerCredentialsFile      string
-	// ProviderConfigSecret is the optional name of a Secret with a provider.tf that declares the Nebius provider
-	// with the mounted credentials file. The Terraform resource injects it into the workspace (fileMappings).
-	// Without it the module has to declare the provider itself.
-	ProviderConfigSecret string
-	// OCIPullSecret and OCIProvider are optional and authenticate to the module repository.
-	OCIPullSecret string
-	OCIProvider   string
-	// RunnerPodApplication and RunnerPodComponent are the labels of the runner pods. Without an application
-	// label kube-janitor deletes a pod after seven days.
-	RunnerPodApplication string
-	RunnerPodComponent   string
+// tofuRenderer renders the resources on the host cluster from the configuration.
+type tofuRenderer struct {
+	config.NebiusClusterCreation
 }
 
 // tofuNames are the names of the resources of one cluster.
@@ -66,7 +48,7 @@ func tofuResourceNames(spec *tofuClusterSpec) tofuNames {
 }
 
 // validateNames checks that the alias works as a label value and in the derived resource names.
-func (c tofuRenderConfig) validateNames(spec *tofuClusterSpec) error {
+func (c tofuRenderer) validateNames(spec *tofuClusterSpec) error {
 	if errs := validation.IsValidLabelValue(spec.Alias); len(errs) > 0 || spec.Alias == "" {
 		return fmt.Errorf("cluster alias %q is not usable as a label value: %v", spec.Alias, errs)
 	}
@@ -79,7 +61,7 @@ func (c tofuRenderConfig) validateNames(spec *tofuClusterSpec) error {
 	return nil
 }
 
-func (c tofuRenderConfig) object(apiVersion, kind, name string, spec *tofuClusterSpec) *unstructured.Unstructured {
+func (c tofuRenderer) object(apiVersion, kind, name string, spec *tofuClusterSpec) *unstructured.Unstructured {
 	return &unstructured.Unstructured{Object: map[string]interface{}{
 		"apiVersion": apiVersion,
 		"kind":       kind,
@@ -95,7 +77,7 @@ func (c tofuRenderConfig) object(apiVersion, kind, name string, spec *tofuCluste
 }
 
 // source renders the OCIRepository holding the cluster module.
-func (c tofuRenderConfig) source(spec *tofuClusterSpec) *unstructured.Unstructured {
+func (c tofuRenderer) source(spec *tofuClusterSpec) *unstructured.Unstructured {
 	o := c.object("source.toolkit.fluxcd.io/v1", "OCIRepository", tofuResourceNames(spec).source, spec)
 	s := map[string]interface{}{
 		"interval": tofuSourceInterval,
@@ -113,7 +95,7 @@ func (c tofuRenderConfig) source(spec *tofuClusterSpec) *unstructured.Unstructur
 }
 
 // terraform renders the Terraform resource that creates the cluster.
-func (c tofuRenderConfig) terraform(spec *tofuClusterSpec) *unstructured.Unstructured {
+func (c tofuRenderer) terraform(spec *tofuClusterSpec) *unstructured.Unstructured {
 	n := tofuResourceNames(spec)
 	o := c.object("infra.contrib.fluxcd.io/v1alpha2", "Terraform", n.terraform, spec)
 	s := map[string]interface{}{
@@ -137,7 +119,6 @@ func (c tofuRenderConfig) terraform(spec *tofuClusterSpec) *unstructured.Unstruc
 			"spec":     c.runnerPodSpec(),
 		},
 	}
-	// "auto" approves every plan; for manual approval the field stays unset and the plan is approved on the resource.
 	if c.ProviderConfigSecret != "" {
 		s["fileMappings"] = []interface{}{
 			map[string]interface{}{
@@ -147,6 +128,7 @@ func (c tofuRenderConfig) terraform(spec *tofuClusterSpec) *unstructured.Unstruc
 			},
 		}
 	}
+	// "auto" approves every plan; for manual approval the field stays unset and the plan is approved on the resource.
 	if spec.Approve == tofuApproveAuto {
 		s["approvePlan"] = "auto"
 	}
@@ -154,36 +136,36 @@ func (c tofuRenderConfig) terraform(spec *tofuClusterSpec) *unstructured.Unstruc
 	return o
 }
 
-func (c tofuRenderConfig) runnerPodLabels() map[string]interface{} {
+func (c tofuRenderer) runnerPodLabels() map[string]interface{} {
 	labels := map[string]interface{}{}
 	if c.RunnerPodApplication != "" {
 		labels["application"] = c.RunnerPodApplication
 	}
-	if c.RunnerPodComponent != "" {
-		labels["component"] = c.RunnerPodComponent
+	if component := cmp.Or(c.RunnerPodComponent, c.Name); component != "" {
+		labels["component"] = component
 	}
 	return labels
 }
 
 // runnerPodSpec gives the runner pods their provider credentials as a mounted file.
-func (c tofuRenderConfig) runnerPodSpec() map[string]interface{} {
+func (c tofuRenderer) runnerPodSpec() map[string]interface{} {
 	return map[string]interface{}{
 		"volumes": []interface{}{
 			map[string]interface{}{
 				"name":   "provider-credentials",
-				"secret": map[string]interface{}{"secretName": c.RunnerCredentialsSecret},
+				"secret": map[string]interface{}{"secretName": c.CredentialsSecret},
 			},
 		},
 		"env": []interface{}{
 			map[string]interface{}{
-				"name":  c.RunnerCredentialsEnv,
-				"value": c.RunnerCredentialsMountPath + "/" + c.RunnerCredentialsFile,
+				"name":  c.CredentialsEnv,
+				"value": c.CredentialsMountPath + "/" + c.CredentialsFile,
 			},
 		},
 		"volumeMounts": []interface{}{
 			map[string]interface{}{
 				"name":      "provider-credentials",
-				"mountPath": c.RunnerCredentialsMountPath,
+				"mountPath": c.CredentialsMountPath,
 				"readOnly":  true,
 			},
 		},
