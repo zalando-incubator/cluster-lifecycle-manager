@@ -33,14 +33,9 @@ func (p *NebiusProvisioner) provisionTofu(ctx context.Context, logger *log.Entry
 	if err != nil {
 		return "", err
 	}
-	vars := map[string]any{}
-	if raw := cluster.ConfigItems["nebius_tofu_variables"]; raw != "" {
-		if err := json.Unmarshal([]byte(raw), &vars); err != nil || vars == nil {
-			return "", fmt.Errorf("nebius_tofu_variables must be a JSON object")
-		}
-	}
-	if _, ok := vars["cluster_name"]; !ok {
-		vars["cluster_name"] = cluster.Alias
+	vars, err := nebiusTofuVariables(cluster)
+	if err != nil {
+		return "", err
 	}
 	files, err := config.TofuModule()
 	if err != nil {
@@ -64,7 +59,7 @@ func (p *NebiusProvisioner) provisionTofu(ctx context.Context, logger *log.Entry
 		if filepath.IsAbs(clean) || clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
 			return "", fmt.Errorf("invalid OpenTofu module path %q", file.Path)
 		}
-		if clean == "clm-backend.tf" || clean == "clm.auto.tfvars.json" {
+		if clean == "clm-backend.tf" || clean == "clm-node-pools-contract.tf" || clean == "clm.auto.tfvars.json" {
 			return "", fmt.Errorf("reserved OpenTofu module path %q", file.Path)
 		}
 		contents := file.Contents
@@ -91,6 +86,11 @@ func (p *NebiusProvisioner) provisionTofu(ctx context.Context, logger *log.Entry
 		return "", err
 	}
 	if err := os.WriteFile(filepath.Join(dir, "clm-backend.tf"), []byte("terraform {\n  backend \"s3\" {}\n}\n"), 0600); err != nil {
+		return "", err
+	}
+	// A stale channel without this input would otherwise ignore the generated
+	// tfvars and silently keep using its fixed pools. Make it fail validation.
+	if err := os.WriteFile(filepath.Join(dir, "clm-node-pools-contract.tf"), []byte("locals {\n  clm_registry_node_pools = var.node_pools\n}\n"), 0600); err != nil {
 		return "", err
 	}
 	if p.apply.dryRun {

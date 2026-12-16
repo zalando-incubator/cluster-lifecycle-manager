@@ -3,6 +3,7 @@ package provisioner
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -27,6 +28,7 @@ func TestNebiusTofuRunsWithIsolatedStateAndCredentials(t *testing.T) {
 	creds := filepath.Join(dir, "credentials.json")
 	require.NoError(t, os.WriteFile(creds, []byte("{}"), 0600))
 	logFile := filepath.Join(dir, "commands")
+	varsFile := filepath.Join(dir, "generated-vars.json")
 	bin := filepath.Join(dir, "bin")
 	require.NoError(t, os.Mkdir(bin, 0700))
 	script := `#!/bin/sh
@@ -37,24 +39,39 @@ test "${TF_CLI_ARGS_apply-unset}" = unset
 test -f clm-backend.tf
 grep -q 'my-cluster' main.tf
 grep -q 'project-1' clm.auto.tfvars.json
+cp clm.auto.tfvars.json "$TEST_VARS_FILE"
 echo "$*" >> "$TEST_LOG"
 if [ "$1" = output ]; then echo '"mk8scluster-created"'; fi
 `
 	require.NoError(t, os.WriteFile(filepath.Join(bin, "tofu"), []byte(script), 0700))
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 	t.Setenv("TEST_LOG", logFile)
+	t.Setenv("TEST_VARS_FILE", varsFile)
 	t.Setenv("TEST_CREDS", creds)
 	t.Setenv("TF_CLI_ARGS_apply", "-lock=false")
 	config, err := channel.NewSimpleConfig("main", dir, false)
 	require.NoError(t, err)
 	p := NewNebiusProvisioner(nil, "", nil, creds, false).(*NebiusProvisioner)
-	cluster := &api.Cluster{ID: "registry-id", Alias: "my-cluster", ConfigItems: map[string]string{
+	cluster := &api.Cluster{ID: "registry-id", Alias: "my-cluster", NodePools: []*api.NodePool{testNebiusCPUPool(), testNebiusGPUPool()}, ConfigItems: map[string]string{
 		"nebius_tofu_state_bucket": "state-bucket", "nebius_tofu_state_region": "eu-central-1", "nebius_tofu_variables": `{"project_id":"project-1"}`,
 	}}
 	adapter := &awsAdapter{config: aws.Config{Credentials: credentials.NewStaticCredentialsProvider("key", "secret", "token")}}
 	id, err := p.provisionTofu(context.Background(), log.NewEntry(log.New()), adapter, cluster, config, nil)
 	require.NoError(t, err)
 	require.Equal(t, "mk8scluster-created", id)
+	varsBytes, err := os.ReadFile(varsFile)
+	require.NoError(t, err)
+	var vars struct {
+		ClusterName string                        `json:"cluster_name"`
+		ProjectID   string                        `json:"project_id"`
+		NodePools   map[string]nebiusTofuNodePool `json:"node_pools"`
+	}
+	require.NoError(t, json.Unmarshal(varsBytes, &vars))
+	require.Equal(t, "my-cluster", vars.ClusterName)
+	require.Equal(t, "project-1", vars.ProjectID)
+	require.Equal(t, nebiusTofuNodePool{Kind: "cpu", Platform: "cpu-d3", Preset: "4vcpu-16gb", MinSize: 1, MaxSize: 3, DiskSizeGiB: 128}, vars.NodePools["cpu-1"])
+	require.Equal(t, nebiusTofuNodePool{Kind: "gpu", Platform: "gpu-h200-sxm", Preset: "1gpu-16vcpu-200gb", MinSize: 0, MaxSize: 2, DiskSizeGiB: 256, GPUDRA: false, GPUDriversPreset: aws.String("cuda13.0")}, vars.NodePools["gpu-1"])
+	require.NotContains(t, string(varsBytes), "pool-secret")
 	commands, err := os.ReadFile(logFile)
 	require.NoError(t, err)
 	lines := strings.Split(strings.TrimSpace(string(commands)), "\n")
@@ -75,7 +92,7 @@ func TestNebiusTofuGeneratedBackendInitializes(t *testing.T) {
 	t.Setenv("TMPDIR", dir)
 	module := filepath.Join(dir, "cluster/nebius/tofu")
 	require.NoError(t, os.MkdirAll(module, 0700))
-	require.NoError(t, os.WriteFile(filepath.Join(module, "main.tf"), []byte("variable \"cluster_name\" { type = string }\n"), 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(module, "main.tf"), []byte("variable \"cluster_name\" { type = string }\nvariable \"node_pools\" { type = any }\n"), 0600))
 	creds := filepath.Join(dir, "credentials.json")
 	require.NoError(t, os.WriteFile(creds, []byte("{}"), 0600))
 	bin := filepath.Join(dir, "bin")
@@ -84,7 +101,8 @@ func TestNebiusTofuGeneratedBackendInitializes(t *testing.T) {
 	// or installing providers. No real apply or cloud calls are made.
 	script := `#!/bin/sh
 if [ "$1" = init ]; then
-  exec "$REAL_TOFU" init -backend=false -get=false -input=false -no-color
+  "$REAL_TOFU" init -backend=false -get=false -input=false -no-color || exit $?
+  exec "$REAL_TOFU" validate -no-color
 fi
 if [ "$1" = output ]; then echo '"mk8scluster-created"'; fi
 `
@@ -94,7 +112,7 @@ if [ "$1" = output ]; then echo '"mk8scluster-created"'; fi
 	config, err := channel.NewSimpleConfig("main", dir, false)
 	require.NoError(t, err)
 	p := NewNebiusProvisioner(nil, "", nil, creds, false).(*NebiusProvisioner)
-	cluster := &api.Cluster{ID: "registry-id", Alias: "test", ConfigItems: map[string]string{"nebius_tofu_state_bucket": "bucket", "nebius_tofu_state_region": "region"}}
+	cluster := &api.Cluster{ID: "registry-id", Alias: "test", ConfigItems: map[string]string{"nebius_tofu_state_bucket": "bucket", "nebius_tofu_state_region": "region", "nebius_allow_empty_node_pools": "true"}}
 	adapter := &awsAdapter{config: aws.Config{Credentials: credentials.NewStaticCredentialsProvider("key", "secret", "token")}}
 	id, err := p.provisionTofu(context.Background(), log.NewEntry(log.New()), adapter, cluster, config, nil)
 	if err != nil {
@@ -106,6 +124,60 @@ if [ "$1" = output ]; then echo '"mk8scluster-created"'; fi
 	}
 	require.NoError(t, err)
 	require.Equal(t, "mk8scluster-created", id)
+}
+
+func TestNebiusTofuInvalidNodePoolStopsBeforeInitialization(t *testing.T) {
+	credentialsFile := filepath.Join(t.TempDir(), "credentials.json")
+	require.NoError(t, os.WriteFile(credentialsFile, []byte("{}"), 0600))
+	p := NewNebiusProvisioner(nil, "", nil, credentialsFile, false).(*NebiusProvisioner)
+	pool := testNebiusCPUPool()
+	pool.InstanceTypes = nil
+	cluster := &api.Cluster{Alias: "test", NodePools: []*api.NodePool{pool}, ConfigItems: map[string]string{
+		"nebius_tofu_state_bucket": "bucket", "nebius_tofu_state_region": "region",
+	}}
+	// A nil config and adapter also ensure validation does not start OpenTofu.
+	_, err := p.provisionTofu(context.Background(), log.NewEntry(log.New()), nil, cluster, nil, nil)
+	require.ErrorContains(t, err, "exactly one nonempty preset")
+}
+
+func TestNebiusTofuRejectsChannelWithoutNodePoolsInput(t *testing.T) {
+	tofu, err := exec.LookPath("tofu")
+	if err != nil {
+		t.Skip("OpenTofu is not installed")
+	}
+	dir := t.TempDir()
+	t.Setenv("TMPDIR", dir)
+	module := filepath.Join(dir, "cluster/nebius/tofu")
+	require.NoError(t, os.MkdirAll(module, 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(module, "main.tf"), []byte("variable \"cluster_name\" { type = string }\n"), 0600))
+	creds := filepath.Join(dir, "credentials.json")
+	require.NoError(t, os.WriteFile(creds, []byte("{}"), 0600))
+	bin := filepath.Join(dir, "bin")
+	require.NoError(t, os.Mkdir(bin, 0700))
+	script := `#!/bin/sh
+if [ "$1" = init ]; then
+  "$REAL_TOFU" init -backend=false -get=false -input=false -no-color || exit $?
+  exec "$REAL_TOFU" validate -no-color
+fi
+exit 99
+`
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "tofu"), []byte(script), 0700))
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	t.Setenv("REAL_TOFU", tofu)
+	config, err := channel.NewSimpleConfig("main", dir, false)
+	require.NoError(t, err)
+	p := NewNebiusProvisioner(nil, "", nil, creds, false).(*NebiusProvisioner)
+	cluster := &api.Cluster{ID: "registry-id", Alias: "test", ConfigItems: map[string]string{"nebius_tofu_state_bucket": "bucket", "nebius_tofu_state_region": "region", "nebius_allow_empty_node_pools": "true"}}
+	adapter := &awsAdapter{config: aws.Config{Credentials: credentials.NewStaticCredentialsProvider("key", "secret", "token")}}
+	_, err = p.provisionTofu(context.Background(), log.NewEntry(log.New()), adapter, cluster, config, nil)
+	require.ErrorContains(t, err, "tofu init failed")
+	logs, err := filepath.Glob(filepath.Join(dir, "clm-nebius-tofu-*", "clm-tofu-init.log"))
+	require.NoError(t, err)
+	require.Len(t, logs, 1)
+	contents, err := os.ReadFile(logs[0])
+	require.NoError(t, err)
+	require.Contains(t, string(contents), "var.node_pools")
+	require.Contains(t, string(contents), "undeclared input variable")
 }
 
 func TestNebiusTofuLogsFailedCommands(t *testing.T) {
@@ -146,7 +218,7 @@ fi
 			config, err := channel.NewSimpleConfig("main", dir, false)
 			require.NoError(t, err)
 			p := NewNebiusProvisioner(nil, "", nil, creds, false).(*NebiusProvisioner)
-			cluster := &api.Cluster{ID: "registry-id", ConfigItems: map[string]string{"nebius_tofu_state_bucket": "bucket", "nebius_tofu_state_region": "region"}}
+			cluster := &api.Cluster{ID: "registry-id", Alias: "test", ConfigItems: map[string]string{"nebius_tofu_state_bucket": "bucket", "nebius_tofu_state_region": "region", "nebius_allow_empty_node_pools": "true"}}
 			adapter := &awsAdapter{config: aws.Config{Credentials: credentials.NewStaticCredentialsProvider("key", "secret", "token")}}
 			var logs bytes.Buffer
 			logger := log.New()
@@ -221,7 +293,7 @@ func TestNebiusTofuRetainsRecoveryStateOnApplyFailure(t *testing.T) {
 	config, err := channel.NewSimpleConfig("main", dir, false)
 	require.NoError(t, err)
 	p := NewNebiusProvisioner(nil, "", nil, creds, false).(*NebiusProvisioner)
-	cluster := &api.Cluster{ID: "registry-id", ConfigItems: map[string]string{"nebius_tofu_state_bucket": "bucket", "nebius_tofu_state_region": "region"}}
+	cluster := &api.Cluster{ID: "registry-id", Alias: "test", ConfigItems: map[string]string{"nebius_tofu_state_bucket": "bucket", "nebius_tofu_state_region": "region", "nebius_allow_empty_node_pools": "true"}}
 	adapter := &awsAdapter{config: aws.Config{Credentials: credentials.NewStaticCredentialsProvider("key", "secret", "token")}}
 	_, provisionErr := p.provisionTofu(context.Background(), log.NewEntry(log.New()), adapter, cluster, config, nil)
 	require.ErrorContains(t, provisionErr, "retained for recovery")

@@ -91,9 +91,9 @@ func (p *NebiusProvisioner) Provision(ctx context.Context, logger *log.Entry, cl
 		values["NebiusClusterID"] = id
 		if !p.apply.dryRun {
 			// Registry identity must remain unchanged for controller bookkeeping.
-			copy := *cluster
-			copy.ID = id
-			clientCluster = &copy
+			discoveryCluster := *cluster
+			discoveryCluster.ID = id
+			clientCluster = &discoveryCluster
 		}
 	}
 	outputs, err := p.provisionClusterStack(ctx, logger, adapter, cluster, config, values)
