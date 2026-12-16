@@ -18,18 +18,13 @@ import (
 )
 
 const (
-	nextVersion                      = "version"
-	mockProvider      api.ProviderID = "<mock>"
-	otherMockProvider api.ProviderID = "<othermock>"
+	nextVersion                 = "version"
+	mockProvider api.ProviderID = "<mock>"
 )
 
 var defaultLogger = log.WithFields(map[string]interface{}{})
 
 type mockProvisioner struct{}
-
-func (p *mockProvisioner) Supports(cluster *api.Cluster) bool {
-	return cluster.Provider == mockProvider
-}
 
 func (p *mockProvisioner) Provision(
 	_ context.Context,
@@ -46,10 +41,6 @@ func (p *mockProvisioner) Decommission(_ context.Context, _ *log.Entry, _ *api.C
 
 type mockErrProvisioner mockProvisioner
 
-func (p *mockErrProvisioner) Supports(_ *api.Cluster) bool {
-	return true
-}
-
 func (p *mockErrProvisioner) Provision(
 	_ context.Context,
 	_ *log.Entry,
@@ -64,10 +55,6 @@ func (p *mockErrProvisioner) Decommission(_ context.Context, _ *log.Entry, _ *ap
 }
 
 type mockErrCreateProvisioner struct{ *mockProvisioner }
-
-func (p *mockErrCreateProvisioner) Supports(_ *api.Cluster) bool {
-	return true
-}
 
 func (p *mockErrCreateProvisioner) Provision(
 	_ context.Context,
@@ -96,10 +83,6 @@ func (p *mockRestartProvisioner) Provision(
 type mockCountingErrProvisioner struct {
 	*mockProvisioner
 	attempt int
-}
-
-func (p *mockCountingErrProvisioner) Supports(_ *api.Cluster) bool {
-	return true
 }
 
 func (p *mockCountingErrProvisioner) Provision(
@@ -244,98 +227,71 @@ func TestProcessCluster(t *testing.T) {
 	for _, ti := range []struct {
 		testcase      string
 		registry      registry.Registry
-		provisioners  map[api.ProviderID]provisioner.Provisioner
+		provisioner   provisioner.Provisioner
 		channelSource channel.ConfigSource
 		options       *Options
 		success       bool
 	}{
 		{
-			testcase: "lifecycle status requested",
-			registry: createMockRegistry(statusRequested, nil),
-			provisioners: map[api.ProviderID]provisioner.Provisioner{
-				mockProvider: &mockProvisioner{},
-			},
+			testcase:    "lifecycle status requested",
+			registry:    createMockRegistry(statusRequested, nil),
+			provisioner: &mockProvisioner{},
 
 			channelSource: MockChannelSource(false, false),
 			options:       defaultOptions,
 			success:       true,
 		},
 		{
-			testcase: "lifecycle status requested, invalid provider",
-			registry: createMockRegistry(statusRequested, nil),
-			provisioners: map[api.ProviderID]provisioner.Provisioner{
-				otherMockProvider: &mockProvisioner{},
-			},
-
-			channelSource: MockChannelSource(false, false),
-			options:       defaultOptions,
-			success:       false,
-		},
-		{
-			testcase: "lifecycle status ready",
-			registry: createMockRegistry(statusReady, nil),
-			provisioners: map[api.ProviderID]provisioner.Provisioner{
-				mockProvider: &mockProvisioner{},
-			},
+			testcase:      "lifecycle status ready",
+			registry:      createMockRegistry(statusReady, nil),
+			provisioner:   &mockProvisioner{},
 			channelSource: MockChannelSource(false, false),
 			options:       defaultOptions,
 			success:       true,
 		},
 		{
-			testcase: "lifecycle status decommission-requested",
-			registry: createMockRegistry(statusDecommissionRequested, nil),
-			provisioners: map[api.ProviderID]provisioner.Provisioner{
-				mockProvider: &mockProvisioner{},
-			},
+			testcase:      "lifecycle status decommission-requested",
+			registry:      createMockRegistry(statusDecommissionRequested, nil),
+			provisioner:   &mockProvisioner{},
 			channelSource: MockChannelSource(false, false),
 			options:       defaultOptions,
 			success:       true,
 		},
 		{
-			testcase: "lifecycle status requested, provisioner.Create fails",
-			registry: createMockRegistry(statusRequested, &api.ClusterStatus{CurrentVersion: nextVersion}),
-			provisioners: map[api.ProviderID]provisioner.Provisioner{
-				mockProvider: &mockErrCreateProvisioner{},
-			},
+			testcase:      "lifecycle status requested, provisioner.Create fails",
+			registry:      createMockRegistry(statusRequested, &api.ClusterStatus{CurrentVersion: nextVersion}),
+			provisioner:   &mockErrCreateProvisioner{},
 			channelSource: MockChannelSource(false, false),
 			options:       defaultOptions,
 			success:       false,
 		},
 		{
-			testcase: "lifecycle status ready, version up to date fails",
-			registry: createMockRegistry(statusReady, &api.ClusterStatus{CurrentVersion: nextVersion}),
-			provisioners: map[api.ProviderID]provisioner.Provisioner{
-				mockProvider: &mockProvisioner{},
-			},
+			testcase:      "lifecycle status ready, version up to date fails",
+			registry:      createMockRegistry(statusReady, &api.ClusterStatus{CurrentVersion: nextVersion}),
+			provisioner:   &mockProvisioner{},
 			channelSource: MockChannelSource(false, false),
 			options:       defaultOptions,
 			success:       true,
 		},
 		{
-			testcase: "lifecycle status ready, provisioner.Version failing",
-			registry: createMockRegistry(statusReady, nil),
-			provisioners: map[api.ProviderID]provisioner.Provisioner{
-				mockProvider: &mockErrProvisioner{},
-			},
+			testcase:      "lifecycle status ready, provisioner.Version failing",
+			registry:      createMockRegistry(statusReady, nil),
+			provisioner:   &mockErrProvisioner{},
 			channelSource: MockChannelSource(false, false),
 			options:       defaultOptions,
 			success:       false,
 		},
 		{
-			testcase: "lifecycle status ready, channelSource.Version() fails",
-			registry: createMockRegistry(statusReady, nil),
-			provisioners: map[api.ProviderID]provisioner.Provisioner{
-				mockProvider: &mockErrProvisioner{},
-			},
+			testcase:      "lifecycle status ready, channelSource.Version() fails",
+			registry:      createMockRegistry(statusReady, nil),
+			provisioner:   &mockErrProvisioner{},
 			channelSource: MockChannelSource(true, false),
 			options:       defaultOptions,
 			success:       false,
 		}, {
-			testcase: "lifecycle status ready, channelVersion.Get() fails",
-			registry: createMockRegistry(statusReady, nil),
-			provisioners: map[api.ProviderID]provisioner.Provisioner{
-				mockProvider: &mockErrProvisioner{},
-			},
+			testcase:      "lifecycle status ready, channelVersion.Get() fails",
+			registry:      createMockRegistry(statusReady, nil),
+			provisioner:   &mockErrProvisioner{},
 			channelSource: MockChannelSource(false, true),
 			options:       defaultOptions,
 			success:       false,
@@ -344,7 +300,7 @@ func TestProcessCluster(t *testing.T) {
 		controller := New(
 			defaultLogger,
 			ti.registry,
-			ti.provisioners,
+			ti.provisioner,
 			ti.channelSource,
 			ti.options,
 		)
@@ -367,87 +323,13 @@ func TestProcessCluster(t *testing.T) {
 	}
 }
 
-func TestIgnoreUnsupportedProvider(t *testing.T) {
-	registry := createMockRegistry("ready", nil)
-	registry.theCluster.Provider = "<unsupported>"
-	controller := New(
-		defaultLogger,
-		registry,
-		map[api.ProviderID]provisioner.Provisioner{
-			mockProvider: &mockProvisioner{},
-		},
-		MockChannelSource(false, false),
-		defaultOptions,
-	)
-
-	err := controller.refresh()
-	require.NoError(t, err)
-
-	next := controller.clusterList.SelectNext(func() {}, nil)
-	require.Nil(t, next)
-}
-
-func TestDropUnsupportedClusters(t *testing.T) {
-	for _, tc := range []struct {
-		testcase     string
-		clusters     []*api.Cluster
-		result       []*api.Cluster
-		provisioners map[api.ProviderID]provisioner.Provisioner
-	}{
-		{
-			testcase:     "empty result on empty input",
-			clusters:     []*api.Cluster{},
-			result:       []*api.Cluster{},
-			provisioners: map[api.ProviderID]provisioner.Provisioner{},
-		},
-		{
-			testcase:     "empty result on nil input",
-			clusters:     nil,
-			result:       []*api.Cluster{},
-			provisioners: map[api.ProviderID]provisioner.Provisioner{},
-		},
-		{
-			testcase: "same result when all clusters supported",
-			clusters: []*api.Cluster{{Provider: mockProvider}},
-			result:   []*api.Cluster{{Provider: mockProvider}},
-			provisioners: map[api.ProviderID]provisioner.Provisioner{
-				mockProvider: &mockProvisioner{},
-			},
-		},
-		{
-			testcase: "filters unsupported clusters",
-			clusters: []*api.Cluster{
-				{Provider: mockProvider},
-				{Provider: otherMockProvider},
-			},
-			result: []*api.Cluster{{Provider: mockProvider}},
-			provisioners: map[api.ProviderID]provisioner.Provisioner{
-				mockProvider: &mockProvisioner{},
-			},
-		},
-	} {
-
-		controller := New(
-			defaultLogger,
-			nil,
-			tc.provisioners,
-			nil,
-			defaultOptions,
-		)
-		res := controller.dropUnsupported(tc.clusters)
-		assert.Equal(t, tc.result, res, tc.testcase)
-	}
-}
-
 func TestCoalesceFailures(t *testing.T) {
 	t.Run("limits various problems", func(t *testing.T) {
 		registry := createMockRegistry("ready", nil)
 		controller := New(
 			defaultLogger,
 			registry,
-			map[api.ProviderID]provisioner.Provisioner{
-				mockProvider: &mockCountingErrProvisioner{},
-			},
+			&mockCountingErrProvisioner{},
 			MockChannelSource(false, false),
 			defaultOptions,
 		)
@@ -472,9 +354,7 @@ func TestCoalesceFailures(t *testing.T) {
 		controller := New(
 			defaultLogger,
 			registry,
-			map[api.ProviderID]provisioner.Provisioner{
-				mockProvider: &mockErrProvisioner{},
-			},
+			&mockErrProvisioner{},
 			MockChannelSource(false, false),
 			defaultOptions,
 		)
@@ -500,9 +380,7 @@ func TestRestartIsNotRecordedAsProblem(t *testing.T) {
 	controller := New(
 		defaultLogger,
 		registry,
-		map[api.ProviderID]provisioner.Provisioner{
-			mockProvider: &mockRestartProvisioner{},
-		},
+		&mockRestartProvisioner{},
 		MockChannelSource(false, false),
 		defaultOptions,
 	)

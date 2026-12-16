@@ -3,6 +3,7 @@ package provisioner
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	cftypes "github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	"github.com/aws/smithy-go"
 	"github.com/cenkalti/backoff"
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
@@ -22,11 +24,13 @@ import (
 	"github.com/zalando-incubator/cluster-lifecycle-manager/channel"
 	"github.com/zalando-incubator/cluster-lifecycle-manager/config"
 	awsUtils "github.com/zalando-incubator/cluster-lifecycle-manager/pkg/aws"
+	"github.com/zalando-incubator/cluster-lifecycle-manager/pkg/aws/eks"
 	"github.com/zalando-incubator/cluster-lifecycle-manager/pkg/cluster-registry/models"
 	"github.com/zalando-incubator/cluster-lifecycle-manager/pkg/decrypter"
 	"github.com/zalando-incubator/cluster-lifecycle-manager/pkg/kubernetes"
 	"github.com/zalando-incubator/cluster-lifecycle-manager/pkg/updatestrategy"
 	"github.com/zalando-incubator/cluster-lifecycle-manager/pkg/util"
+	"github.com/zalando-incubator/cluster-lifecycle-manager/registry"
 	"github.com/zalando-incubator/kube-ingress-aws-controller/certs"
 	"golang.org/x/oauth2"
 	"gopkg.in/yaml.v2"
@@ -75,17 +79,107 @@ const (
 )
 
 type clusterpyProvisioner struct {
-	awsConfigOptions  []func(*awsconfig.LoadOptions) error
-	secretDecrypter   decrypter.Decrypter
-	assumedRole       string
-	dryRun            bool
-	tokenSource       oauth2.TokenSource
-	applyOnly         bool
-	updateStrategy    config.UpdateStrategy
-	hook              CreationHook
-	removeVolumes     bool
-	manageEtcdStack   bool
-	manageMasterNodes bool
+	awsConfigOptions []func(*awsconfig.LoadOptions) error
+	secretDecrypter  decrypter.Decrypter
+	assumedRole      string
+	dryRun           bool
+	tokenSource      oauth2.TokenSource
+	applyOnly        bool
+	updateStrategy   config.UpdateStrategy
+	registry         registry.Registry
+	removeVolumes    bool
+	manageEtcdStack  bool
+}
+
+// New returns the provisioner for both zalando-aws and zalando-eks clusters.
+// tokenSource is only used for zalando-aws; EKS builds its own from the AWS
+// config.
+func New(
+	tokenSource oauth2.TokenSource,
+	secretDecrypter decrypter.Decrypter,
+	assumedRole string,
+	awsConfigOptions []func(*awsconfig.LoadOptions) error,
+	clusterRegistry registry.Registry,
+	options *Options,
+) Provisioner {
+	p := &clusterpyProvisioner{
+		awsConfigOptions: awsConfigOptions,
+		assumedRole:      assumedRole,
+		secretDecrypter:  secretDecrypter,
+		tokenSource:      tokenSource,
+		registry:         clusterRegistry,
+	}
+	if options != nil {
+		p.dryRun = options.DryRun
+		p.applyOnly = options.ApplyOnly
+		p.updateStrategy = options.UpdateStrategy
+		p.removeVolumes = options.RemoveVolumes
+		p.manageEtcdStack = options.ManageEtcdStack
+	}
+	return p
+}
+
+func (p *clusterpyProvisioner) Provision(
+	ctx context.Context,
+	logger *log.Entry,
+	cluster *api.Cluster,
+	channelConfig channel.Config,
+) error {
+	// fail before touching AWS
+	if cluster.Provider != api.ZalandoAWSProvider && cluster.Provider != api.ZalandoEKSProvider {
+		return ErrProviderNotSupported
+	}
+
+	awsAdapter, err := p.setupAWSAdapter(ctx, logger, cluster)
+	if err != nil {
+		return fmt.Errorf("failed to setup AWS Adapter: %v", err)
+	}
+
+	logger.Infof("clusterpy: Prepare for provisioning cluster %s (%s)..", cluster.ID, cluster.LifecycleStatus)
+
+	return p.provision(ctx, logger, awsAdapter, p.clusterTokenSource(awsAdapter, cluster), cluster, channelConfig)
+}
+
+// Decommission decommissions a cluster provisioned in AWS.
+func (p *clusterpyProvisioner) Decommission(
+	ctx context.Context,
+	logger *log.Entry,
+	cluster *api.Cluster,
+) error {
+	// fail before touching AWS
+	if cluster.Provider != api.ZalandoAWSProvider && cluster.Provider != api.ZalandoEKSProvider {
+		return ErrProviderNotSupported
+	}
+
+	awsAdapter, err := p.setupAWSAdapter(ctx, logger, cluster)
+	if err != nil {
+		return fmt.Errorf("failed to setup AWS Adapter: %v", err)
+	}
+
+	var caData []byte
+	if cluster.Provider == api.ZalandoEKSProvider {
+		var details *EKSClusterDetails
+		details, caData, err = lookupEKSCluster(ctx, awsAdapter, cluster)
+		if isEKSClusterNotFound(err) {
+			logger.Infof("EKS cluster not found: %s", cluster.ID)
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		cluster.APIServerURL = details.Endpoint
+	}
+
+	return p.decommission(ctx, logger, awsAdapter, p.clusterTokenSource(awsAdapter, cluster), cluster, caData)
+}
+
+// clusterTokenSource returns the token source for talking to the cluster API:
+// EKS derives it from the AWS config, zalando-aws uses the injected one.
+func (p *clusterpyProvisioner) clusterTokenSource(adapter *awsAdapter, cluster *api.Cluster) oauth2.TokenSource {
+	if cluster.Provider == api.ZalandoEKSProvider {
+		return eks.NewTokenSource(adapter.config, cluster.Alias)
+	}
+	return p.tokenSource
 }
 
 type manifestPackage struct {
@@ -318,7 +412,11 @@ func (p *clusterpyProvisioner) provision(
 	}
 
 	// create or update the etcd stack
-	if p.manageEtcdStack && cluster.Provider == api.ZalandoAWSProvider {
+	isEKS := cluster.Provider == api.ZalandoEKSProvider
+	manageEtcdStack := p.manageEtcdStack && !isEKS
+	manageMasterNodes := !isEKS
+
+	if manageEtcdStack {
 		etcdKMSKeyARN, err := awsAdapter.resolveKeyID(ctx, etcdKMSKeyAlias)
 		if err != nil {
 			return err
@@ -345,22 +443,12 @@ func (p *clusterpyProvisioner) provision(
 		return err
 	}
 
-	var postOptions *HookResponse
-	if p.hook != nil {
-		postOptions, err = p.hook.Execute(
-			ctx,
-			awsAdapter,
-			cluster,
-		)
+	// EKS only knows its API server and CA after the cluster stack exists.
+	var caData []byte
+	if isEKS {
+		caData, err = p.discoverEKS(ctx, awsAdapter, cluster)
 		if err != nil {
 			return err
-		}
-
-		if postOptions.APIServerURL != "" {
-			cluster.APIServerURL = postOptions.APIServerURL
-		}
-		if postOptions.ServiceCIDR != "" {
-			cluster.ConfigItems["service_cidr"] = postOptions.ServiceCIDR
 		}
 	}
 
@@ -410,7 +498,7 @@ func (p *clusterpyProvisioner) provision(
 			instanceTypes:  instanceTypes,
 		},
 		tokenSource,
-		postOptions,
+		caData,
 	)
 	if err != nil {
 		return err
@@ -430,13 +518,13 @@ func (p *clusterpyProvisioner) provision(
 		awsAdapter,
 		tokenSource,
 		cluster,
-		postOptions,
+		caData,
 	)
 	if err != nil {
 		return err
 	}
 
-	if p.manageMasterNodes {
+	if manageMasterNodes {
 		err = nodePoolGroups["masters"].provisionNodePoolGroup(
 			ctx,
 			values,
@@ -463,7 +551,7 @@ func (p *clusterpyProvisioner) provision(
 		deletions,
 		cfDeletions,
 		manifests,
-		postOptions,
+		caData,
 	)
 	if err != nil {
 		return err
@@ -780,7 +868,6 @@ func (p *clusterpyProvisioner) decommission(
 	tokenSource oauth2.TokenSource,
 	cluster *api.Cluster,
 	caData []byte,
-	preClusterStackDeletionHooks ...func(ctx context.Context, cluster *api.Cluster) error,
 ) error {
 	logger.Infof("Decommissioning cluster: %s (%s)", cluster.Alias, cluster.ID)
 
@@ -831,10 +918,8 @@ func (p *clusterpyProvisioner) decommission(
 		return err
 	}
 
-	// execute provider specific hooks, pre cluster stack deletion.
-	for _, hook := range preClusterStackDeletionHooks {
-		err := hook(ctx, cluster)
-		if err != nil {
+	if cluster.Provider == api.ZalandoEKSProvider {
+		if err := awsAdapter.DeleteLeakedAWSVPCCNIENIs(ctx, cluster); err != nil {
 			return err
 		}
 	}
@@ -984,7 +1069,7 @@ func (p *clusterpyProvisioner) updater(
 	awsAdapter *awsAdapter,
 	tokenSource oauth2.TokenSource,
 	cluster *api.Cluster,
-	options *HookResponse,
+	decodedCA []byte,
 ) (updatestrategy.UpdateStrategy, error) {
 
 	// allow clusters to override their update strategy.
@@ -1003,10 +1088,6 @@ func (p *clusterpyProvisioner) updater(
 		PollInterval:                   p.updateStrategy.PollInterval,
 	}
 
-	var decodedCA []byte
-	if options != nil {
-		decodedCA = options.CAData
-	}
 	client, err := kubernetes.NewClient(
 		cluster.APIServerURL,
 		tokenSource,
@@ -1193,12 +1274,8 @@ func (p *clusterpyProvisioner) Deletions(
 	tokenSource oauth2.TokenSource,
 	cluster *api.Cluster,
 	deletions []*kubernetes.Resource,
-	options *HookResponse,
+	caData []byte,
 ) error {
-	var caData []byte
-	if options != nil {
-		caData = options.CAData
-	}
 	k8sClients, err := kubernetes.NewClientsCollection(
 		cluster.APIServerURL,
 		tokenSource,
@@ -1394,7 +1471,7 @@ func (p *clusterpyProvisioner) apply(
 	deletions *deletions,
 	cfDeletions *cfDeletions,
 	renderedManifests []manifestPackage,
-	options *HookResponse,
+	caData []byte,
 ) error {
 	logger.Debugf("Running PreApply deletions (%d)", len(deletions.PreApply))
 	err := p.Deletions(
@@ -1403,7 +1480,7 @@ func (p *clusterpyProvisioner) apply(
 		tokenSource,
 		cluster,
 		deletions.PreApply,
-		options,
+		caData,
 	)
 	if err != nil {
 		return err
@@ -1420,11 +1497,6 @@ func (p *clusterpyProvisioner) apply(
 	//validating input
 	if !strings.HasPrefix(cluster.InfrastructureAccount, "aws:") {
 		return fmt.Errorf("wrong format for string InfrastructureAccount: %s", cluster.InfrastructureAccount)
-	}
-
-	var caData []byte
-	if options != nil {
-		caData = options.CAData
 	}
 
 	kubectlApplier, err := kubernetes.NewApplier(kubernetes.NewConfigFromHost(cluster.APIServerURL, tokenSource, caData), maxApplyRetries)
@@ -1451,7 +1523,7 @@ func (p *clusterpyProvisioner) apply(
 		tokenSource,
 		cluster,
 		deletions.PostApply,
-		options,
+		caData,
 	)
 	if err != nil {
 		return err
@@ -1572,4 +1644,76 @@ func (npg *nodePoolGroup) provisionNodePoolGroup(ctx context.Context, values map
 		}
 	}
 	return nil
+}
+
+const (
+	KeyEKSEndpoint      = "eks_endpoint"
+	KeyEKSCAData        = "eks_certificate_authority_data"
+	KeyEKSOIDCIssuerURL = "eks_oidc_issuer_url"
+)
+
+// discoverEKS reads the API server URL, CA and service CIDR that are only
+// known once the cluster stack exists, stores them on the cluster (and in the
+// registry) and returns the decoded CA data.
+func (p *clusterpyProvisioner) discoverEKS(
+	ctx context.Context,
+	adapter awsInterface,
+	cluster *api.Cluster,
+) ([]byte, error) {
+	details, caData, err := lookupEKSCluster(ctx, adapter, cluster)
+	if err != nil {
+		return nil, err
+	}
+
+	if cluster.ConfigItems == nil {
+		cluster.ConfigItems = map[string]string{}
+	}
+
+	toUpdate := map[string]string{}
+	for k, v := range map[string]string{
+		KeyEKSEndpoint:      details.Endpoint,
+		KeyEKSCAData:        details.CertificateAuthority,
+		KeyEKSOIDCIssuerURL: details.OIDCIssuerURL,
+	} {
+		if cluster.ConfigItems[k] != v {
+			toUpdate[k] = v
+		}
+	}
+
+	if err := p.registry.UpdateConfigItems(cluster, toUpdate); err != nil {
+		return nil, err
+	}
+
+	if details.Endpoint != "" {
+		cluster.APIServerURL = details.Endpoint
+	}
+	if details.ServiceCIDR != "" {
+		cluster.ConfigItems["service_cidr"] = details.ServiceCIDR
+	}
+
+	return caData, nil
+}
+
+// lookupEKSCluster returns the details of an EKS cluster and its decoded CA.
+func lookupEKSCluster(
+	ctx context.Context,
+	adapter awsInterface,
+	cluster *api.Cluster,
+) (*EKSClusterDetails, []byte, error) {
+	details, err := adapter.GetEKSClusterDetails(ctx, cluster)
+	if err != nil {
+		return nil, nil, err
+	}
+	caData, err := base64.StdEncoding.DecodeString(details.CertificateAuthority)
+	if err != nil {
+		return nil, nil, err
+	}
+	return details, caData, nil
+}
+
+func isEKSClusterNotFound(err error) bool {
+	var apiErr smithy.APIError
+	return errors.As(err, &apiErr) &&
+		apiErr.ErrorCode() == "ResourceNotFoundException" &&
+		strings.Contains(apiErr.ErrorMessage(), "No cluster found for name")
 }

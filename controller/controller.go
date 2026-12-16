@@ -49,7 +49,7 @@ type Options struct {
 type Controller struct {
 	logger               *log.Entry
 	registry             registry.Registry
-	provisioners         map[api.ProviderID]provisioner.Provisioner
+	provisioner          provisioner.Provisioner
 	providers            []string
 	channelConfigSourcer channel.ConfigSource
 	interval             time.Duration
@@ -62,7 +62,7 @@ type Controller struct {
 func New(
 	logger *log.Entry,
 	registry registry.Registry,
-	provisioners map[api.ProviderID]provisioner.Provisioner,
+	provisioner provisioner.Provisioner,
 	channelConfigSourcer channel.ConfigSource,
 	options *Options,
 ) *Controller {
@@ -72,7 +72,7 @@ func New(
 	return &Controller{
 		logger:               logger,
 		registry:             registry,
-		provisioners:         provisioners,
+		provisioner:          provisioner,
 		providers:            options.Providers,
 		channelConfigSourcer: channel.NewCachingSource(channelConfigSourcer),
 		interval:             options.Interval,
@@ -149,29 +149,8 @@ func (c *Controller) refresh() error {
 		return err
 	}
 
-	c.clusterList.UpdateAvailable(c.channelConfigSourcer, c.dropUnsupported(clusters))
+	c.clusterList.UpdateAvailable(c.channelConfigSourcer, clusters)
 	return nil
-}
-
-// dropUnsupported removes clusters not supported by the current provisioner
-func (c *Controller) dropUnsupported(clusters []*api.Cluster) []*api.Cluster {
-	result := make([]*api.Cluster, 0, len(clusters))
-	for _, cluster := range clusters {
-		supports := false
-		for _, provisioner := range c.provisioners {
-			if provisioner.Supports(cluster) {
-				supports = true
-				result = append(result, cluster)
-				break
-			}
-		}
-
-		if !supports {
-			log.Debugf("Unsupported cluster: %s", cluster.ID)
-			continue
-		}
-	}
-	return result
 }
 
 // doProcessCluster checks if an action needs to be taken depending on the
@@ -198,15 +177,6 @@ func (c *Controller) doProcessCluster(ctx context.Context, logger *log.Entry, cl
 		}
 	}()
 
-	provisioner, ok := c.provisioners[api.ProviderID(cluster.Provider)]
-	if !ok {
-		return fmt.Errorf(
-			"cluster %s: unknown provider %q",
-			cluster.ID,
-			cluster.Provider,
-		)
-	}
-
 	switch cluster.LifecycleStatus {
 	case statusRequested, statusReady:
 		cluster.Status.NextVersion = clusterInfo.NextVersion.String()
@@ -217,7 +187,7 @@ func (c *Controller) doProcessCluster(ctx context.Context, logger *log.Entry, cl
 			}
 		}
 
-		err = provisioner.Provision(ctx, logger, cluster, config)
+		err = c.provisioner.Provision(ctx, logger, cluster, config)
 		if err != nil {
 			return err
 		}
@@ -228,7 +198,7 @@ func (c *Controller) doProcessCluster(ctx context.Context, logger *log.Entry, cl
 		cluster.Status.NextVersion = ""
 		cluster.Status.Problems = []*api.Problem{}
 	case statusDecommissionRequested:
-		err = provisioner.Decommission(ctx, logger, cluster)
+		err = c.provisioner.Decommission(ctx, logger, cluster)
 		if err != nil {
 			return err
 		}

@@ -165,12 +165,8 @@ type KarpenterNodePoolProvisioner struct {
 func NewKarpenterNodePoolProvisioner(
 	n NodePoolTemplateRenderer,
 	ts oauth2.TokenSource,
-	options *HookResponse,
+	caData []byte,
 ) (*KarpenterNodePoolProvisioner, error) {
-	var caData []byte
-	if options != nil && len(options.CAData) > 0 {
-		caData = options.CAData
-	}
 	c, err := kubernetes.NewControllerClient(n.cluster.APIServerURL, ts, caData)
 	if err != nil {
 		return nil, err
