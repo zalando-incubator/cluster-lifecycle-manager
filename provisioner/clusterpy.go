@@ -119,15 +119,15 @@ func New(
 	return p
 }
 
+// Provision creates or updates the cluster.
 func (p *clusterpyProvisioner) Provision(
 	ctx context.Context,
 	logger *log.Entry,
 	cluster *api.Cluster,
 	channelConfig channel.Config,
 ) error {
-	// fail before touching AWS
-	if cluster.Provider != api.ZalandoAWSProvider && cluster.Provider != api.ZalandoEKSProvider {
-		return ErrProviderNotSupported
+	if err := checkProvider(cluster); err != nil {
+		return err
 	}
 
 	awsAdapter, err := p.setupAWSAdapter(ctx, logger, cluster)
@@ -137,18 +137,40 @@ func (p *clusterpyProvisioner) Provision(
 
 	logger.Infof("clusterpy: Prepare for provisioning cluster %s (%s)..", cluster.ID, cluster.LifecycleStatus)
 
-	return p.provision(ctx, logger, awsAdapter, p.clusterTokenSource(awsAdapter, cluster), cluster, channelConfig)
+	// EKS has no etcd stack and no master nodes of its own
+	isEKS := cluster.Provider == api.ZalandoEKSProvider
+	manageEtcdStack := p.manageEtcdStack && !isEKS
+	manageMasterNodes := !isEKS
+
+	// create or update the AWS side of the cluster
+	infra, err := p.provisionInfrastructure(ctx, logger, awsAdapter, cluster, channelConfig, manageEtcdStack)
+	if err != nil {
+		return err
+	}
+
+	// EKS only knows its API server and CA after the cluster stack exists
+	var caData []byte
+	if isEKS {
+		caData, err = p.discoverEKS(ctx, awsAdapter, cluster)
+		if err != nil {
+			return err
+		}
+	}
+
+	// create the node pools and apply the manifests; for zalando-aws the master
+	// node pool is what brings the API server up, EKS already has one
+	return p.configureCluster(ctx, logger, awsAdapter, p.clusterTokenSource(awsAdapter, cluster), cluster, channelConfig, infra, caData, manageMasterNodes)
 }
 
-// Decommission decommissions a cluster provisioned in AWS.
+// Decommission deletes the cluster. A EKS cluster that no longer exists is
+// treated as already deleted.
 func (p *clusterpyProvisioner) Decommission(
 	ctx context.Context,
 	logger *log.Entry,
 	cluster *api.Cluster,
 ) error {
-	// fail before touching AWS
-	if cluster.Provider != api.ZalandoAWSProvider && cluster.Provider != api.ZalandoEKSProvider {
-		return ErrProviderNotSupported
+	if err := checkProvider(cluster); err != nil {
+		return err
 	}
 
 	awsAdapter, err := p.setupAWSAdapter(ctx, logger, cluster)
@@ -156,10 +178,10 @@ func (p *clusterpyProvisioner) Decommission(
 		return fmt.Errorf("failed to setup AWS Adapter: %v", err)
 	}
 
+	// EKS needs its API server and CA to clean up the Kubernetes side
 	var caData []byte
 	if cluster.Provider == api.ZalandoEKSProvider {
-		var details *EKSClusterDetails
-		details, caData, err = lookupEKSCluster(ctx, awsAdapter, cluster)
+		caData, err = resolveEKSCluster(ctx, awsAdapter, cluster)
 		if isEKSClusterNotFound(err) {
 			logger.Infof("EKS cluster not found: %s", cluster.ID)
 			return nil
@@ -167,10 +189,29 @@ func (p *clusterpyProvisioner) Decommission(
 		if err != nil {
 			return err
 		}
-		cluster.APIServerURL = details.Endpoint
 	}
 
-	return p.decommission(ctx, logger, awsAdapter, p.clusterTokenSource(awsAdapter, cluster), cluster, caData)
+	return p.deleteCluster(ctx, logger, awsAdapter, p.clusterTokenSource(awsAdapter, cluster), cluster, caData)
+}
+
+// checkProvider fails for providers this provisioner doesn't handle, before
+// anything in AWS is touched.
+func checkProvider(cluster *api.Cluster) error {
+	if cluster.Provider != api.ZalandoAWSProvider && cluster.Provider != api.ZalandoEKSProvider {
+		return ErrProviderNotSupported
+	}
+	return nil
+}
+
+// resolveEKSCluster sets the cluster's API server URL from the EKS cluster and
+// returns its CA data.
+func resolveEKSCluster(ctx context.Context, awsAdapter *awsAdapter, cluster *api.Cluster) ([]byte, error) {
+	details, caData, err := lookupEKSCluster(ctx, awsAdapter, cluster)
+	if err != nil {
+		return nil, err
+	}
+	cluster.APIServerURL = details.Endpoint
+	return caData, nil
 }
 
 // clusterTokenSource returns the token source for talking to the cluster API:
@@ -254,59 +295,131 @@ func (p *clusterpyProvisioner) propagateConfigItemsToNodePools(cluster *api.Clus
 	}
 }
 
-func (p *clusterpyProvisioner) provision(
+// clusterInfra is what provisionInfrastructure hands over to configureCluster.
+type clusterInfra struct {
+	instanceTypes *awsUtils.InstanceTypes
+	values        map[string]interface{}
+	bucketName    string
+	azInfoNodes   *AZInfo
+}
+
+// provisionInfrastructure prepares and creates the AWS side of the cluster
+// (subnets, S3 bucket, optional etcd stack and the cluster stack).
+func (p *clusterpyProvisioner) provisionInfrastructure(
 	ctx context.Context,
 	logger *log.Entry,
 	awsAdapter *awsAdapter,
-	tokenSource oauth2.TokenSource,
 	cluster *api.Cluster,
 	channelConfig channel.Config,
-) error {
+	manageEtcdStack bool,
+) (*clusterInfra, error) {
 	// fetch instance data that will be used by all the render functions
 	instanceTypes, err := awsUtils.NewInstanceTypesFromAWS(ctx, awsAdapter.ec2Client)
 	if err != nil {
-		return fmt.Errorf("failed to fetch instance types from AWS")
+		return nil, fmt.Errorf("failed to fetch instance types from AWS")
 	}
 
-	err = p.applyDefaultsToManifests(
-		ctx,
-		awsAdapter,
-		cluster,
-		channelConfig,
-		instanceTypes,
-	)
+	// fill in the cluster's config item defaults
+	err = p.applyDefaultsToManifests(ctx, awsAdapter, cluster, channelConfig, instanceTypes)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	// get VPC information
-	var vpc *ec2types.Vpc
-	vpcID, ok := cluster.ConfigItems[vpcIDConfigItemKey]
-	if !ok { // if vpcID is not defined, autodiscover it
-		vpc, err = awsAdapter.GetDefaultVPC(ctx)
-		if err != nil {
-			return err
-		}
-		vpcID = aws.ToString(vpc.VpcId)
-		cluster.ConfigItems[vpcIDConfigItemKey] = vpcID
-	} else {
-		vpc, err = awsAdapter.GetVPC(ctx, vpcID)
-		if err != nil {
-			return err
-		}
+	vpc, err := discoverVPC(ctx, awsAdapter, cluster)
+	if err != nil {
+		return nil, err
 	}
 
+	// stop here if the run was cancelled, before looking up subnets
 	if err = ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 
+	// pick the subnets of the VPC for each role
+	azs, err := selectAZInfos(ctx, awsAdapter, cluster, aws.ToString(vpc.VpcId))
+	if err != nil {
+		return nil, err
+	}
+
+	// build the template values describing the network
+	values, err := networkValues(ctx, awsAdapter, cluster, vpc, azs)
+	if err != nil {
+		return nil, err
+	}
+
+	// create S3 bucket with AWS account ID to ensure uniqueness across
+	// accounts
+	bucketName := fmt.Sprintf(clmCFBucketPattern, strings.TrimPrefix(cluster.InfrastructureAccount, "aws:"), cluster.Region)
+	err = awsAdapter.createS3Bucket(ctx, bucketName)
+	if err != nil {
+		return nil, err
+	}
+
+	// create or update the etcd stack
+	if manageEtcdStack {
+		err = provisionEtcdStack(ctx, logger, awsAdapter, cluster, channelConfig, values, bucketName, instanceTypes)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// stop here if the run was cancelled, before touching the cluster stack
+	if err = ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	// create or update the cluster stack and expose its outputs to the templates
+	outputs, err := createOrUpdateClusterStack(ctx, channelConfig, cluster, values, awsAdapter, bucketName, instanceTypes)
+	if err != nil {
+		return nil, err
+	}
+	values[clusterStackOutputKey] = outputs
+
+	// don't hand over to configureCluster if the run was cancelled meanwhile
+	if err = ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	return &clusterInfra{
+		instanceTypes: instanceTypes,
+		values:        values,
+		bucketName:    bucketName,
+		azInfoNodes:   azs.nodes,
+	}, nil
+}
+
+// discoverVPC returns the cluster's VPC, falling back to the default VPC
+// (and recording its ID in the config items) when none is configured.
+func discoverVPC(ctx context.Context, awsAdapter *awsAdapter, cluster *api.Cluster) (*ec2types.Vpc, error) {
+	vpcID, ok := cluster.ConfigItems[vpcIDConfigItemKey]
+	if ok {
+		return awsAdapter.GetVPC(ctx, vpcID)
+	}
+
+	vpc, err := awsAdapter.GetDefaultVPC(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cluster.ConfigItems[vpcIDConfigItemKey] = aws.ToString(vpc.VpcId)
+	return vpc, nil
+}
+
+// azInfos holds the best subnet of each AZ for every subnet role.
+type azInfos struct {
+	lbs, nodes, internalNodes, pods *AZInfo
+}
+
+// selectAZInfos picks the subnets of the VPC for each role, honoring the
+// subnets and availability zones config items.
+func selectAZInfos(ctx context.Context, awsAdapter *awsAdapter, cluster *api.Cluster, vpcID string) (*azInfos, error) {
 	subnets, err := awsAdapter.GetSubnets(ctx, vpcID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	if err = ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 
 	subnets = filterSubnets(subnets, subnetNot(isCustomSubnet))
@@ -316,48 +429,66 @@ func (p *clusterpyProvisioner) provision(
 		ids := strings.Split(subnetIDs, ",")
 		subnets = filterSubnets(subnets, subnetIDIncluded(ids))
 		if len(subnets) != len(ids) {
-			return fmt.Errorf("invalid or unknown subnets; desired %v", ids)
+			return nil, fmt.Errorf("invalid or unknown subnets; desired %v", ids)
 		}
 	}
 
 	// find the best subnet for each AZ
-	azInfoLBs := selectSubnetIDs(subnets, subnetELBRoleTagName)
-	azInfoNodes := selectSubnetIDs(subnets, subnetNodeRoleTagName)
-	azInfoIntenalNodes := selectSubnetIDs(subnets, subnetInternalNodeRoleTagName)
-	azInfoPods := selectSubnetIDs(subnets, subnetPodRoleTagName)
+	azs := &azInfos{
+		lbs:           selectSubnetIDs(subnets, subnetELBRoleTagName),
+		nodes:         selectSubnetIDs(subnets, subnetNodeRoleTagName),
+		internalNodes: selectSubnetIDs(subnets, subnetInternalNodeRoleTagName),
+		pods:          selectSubnetIDs(subnets, subnetPodRoleTagName),
+	}
 
 	// if availability zones are defined, filter the subnet list
 	if azNames, ok := cluster.ConfigItems[availabilityZonesConfigItemKey]; ok {
-		azInfoLBs = azInfoLBs.RestrictAZs(strings.Split(azNames, ","))
-		azInfoNodes = azInfoNodes.RestrictAZs(strings.Split(azNames, ","))
-		azInfoIntenalNodes = azInfoIntenalNodes.RestrictAZs(strings.Split(azNames, ","))
+		names := strings.Split(azNames, ",")
+		azs.lbs = azs.lbs.RestrictAZs(names)
+		azs.nodes = azs.nodes.RestrictAZs(names)
+		azs.internalNodes = azs.internalNodes.RestrictAZs(names)
 	}
 
 	// optional config item to hard-code subnets. This is useful for
 	// migrating between subnets.
 	if _, ok := cluster.ConfigItems[subnetsConfigItemKey]; !ok {
-		cluster.ConfigItems[subnetsConfigItemKey] = azInfoNodes.SubnetsByAZ()[subnetAllAZName]
+		cluster.ConfigItems[subnetsConfigItemKey] = azs.nodes.SubnetsByAZ()[subnetAllAZName]
 	}
 
-	apiURL, err := url.Parse(cluster.APIServerURL)
-	if err != nil {
-		return err
-	}
+	return azs, nil
+}
 
-	// TODO: should this be done like this or via a config item?
-	hostedZone, err := util.GetHostedZone(cluster.APIServerURL)
+// findLoadBalancerCertID returns the ID of the certificate that best matches
+// the API server host.
+func findLoadBalancerCertID(ctx context.Context, awsAdapter *awsAdapter, apiServerURL string) (string, error) {
+	apiURL, err := url.Parse(apiServerURL)
 	if err != nil {
-		return err
+		return "", err
 	}
 
 	certificates, err := awsAdapter.GetCertificates(ctx)
 	if err != nil {
-		return err
+		return "", err
 	}
 
-	loadBalancerCert, err := certs.FindBestMatchingCertificate(certificates, apiURL.Host)
+	cert, err := certs.FindBestMatchingCertificate(certificates, apiURL.Host)
 	if err != nil {
-		return err
+		return "", err
+	}
+	return cert.ID(), nil
+}
+
+// networkValues builds the template values describing the cluster's network.
+func networkValues(ctx context.Context, awsAdapter *awsAdapter, cluster *api.Cluster, vpc *ec2types.Vpc, azs *azInfos) (map[string]interface{}, error) {
+	// TODO: should this be done like this or via a config item?
+	hostedZone, err := util.GetHostedZone(cluster.APIServerURL)
+	if err != nil {
+		return nil, err
+	}
+
+	loadBalancerCertID, err := findLoadBalancerCertID(ctx, awsAdapter, cluster.APIServerURL)
+	if err != nil {
+		return nil, err
 	}
 
 	vpcIPv6CIDRs := make([]string, 0, len(vpc.Ipv6CidrBlockAssociationSet))
@@ -365,213 +496,165 @@ func (p *clusterpyProvisioner) provision(
 		vpcIPv6CIDRs = append(vpcIPv6CIDRs, aws.ToString(ipv6Cidr.Ipv6CidrBlock))
 	}
 
-	values := map[string]interface{}{
-		subnetsValueKey:             azInfoNodes.SubnetsByAZ(),
-		availabilityZonesValueKey:   azInfoNodes.AvailabilityZones(),
-		subnetIPV6CIDRsKey:          strings.Join(azInfoNodes.SubnetIPv6CIDRs(), ","),
-		"lb_subnets":                azInfoLBs.SubnetsByAZ(),
-		"internal_node_subnets":     azInfoIntenalNodes.SubnetsByAZ(),
-		"pod_subnets":               azInfoPods.SubnetsByAZ(),
-		"hosted_zone":               hostedZone,
-		"load_balancer_certificate": loadBalancerCert.ID(),
-		"vpc_ipv4_cidr":             aws.ToString(vpc.CidrBlock),
-		"vpc_ipv6_cidrs":            vpcIPv6CIDRs,
-	}
-
 	// The number of nodes the node subnets can hold, for clusters where
 	// this is the limit instead of a pod CIDR.
 	usablePercent, err := nodeSubnetsUsablePercent(cluster)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	maxNodes, err := azInfoNodes.MaxNodes(usablePercent)
+	maxNodes, err := azs.nodes.MaxNodes(usablePercent)
 	if err != nil {
-		return fmt.Errorf("failed to calculate the max number of nodes of the node subnets: %w", err)
-	}
-	values[nodeSubnetsMaxNodesKey] = maxNodes
-
-	// render the k8s deletions manifests to find out if they're valid
-	deletions, err := parseDeletions(channelConfig, cluster, values, awsAdapter, instanceTypes)
-	if err != nil {
-		return err
+		return nil, fmt.Errorf("failed to calculate the max number of nodes of the node subnets: %w", err)
 	}
 
-	// render the cf deletions stacks to find out if they're valid
-	cfDeletions, err := parseCFDeletions(channelConfig, cluster, values, awsAdapter, instanceTypes)
-	if err != nil {
-		return err
-	}
+	return map[string]interface{}{
+		subnetsValueKey:             azs.nodes.SubnetsByAZ(),
+		availabilityZonesValueKey:   azs.nodes.AvailabilityZones(),
+		subnetIPV6CIDRsKey:          strings.Join(azs.nodes.SubnetIPv6CIDRs(), ","),
+		"lb_subnets":                azs.lbs.SubnetsByAZ(),
+		"internal_node_subnets":     azs.internalNodes.SubnetsByAZ(),
+		"pod_subnets":               azs.pods.SubnetsByAZ(),
+		"hosted_zone":               hostedZone,
+		"load_balancer_certificate": loadBalancerCertID,
+		"vpc_ipv4_cidr":             aws.ToString(vpc.CidrBlock),
+		"vpc_ipv6_cidrs":            vpcIPv6CIDRs,
+		nodeSubnetsMaxNodesKey:      maxNodes,
+	}, nil
+}
 
-	// create S3 bucket with AWS account ID to ensure uniqueness across
-	// accounts
-	bucketName := fmt.Sprintf(clmCFBucketPattern, strings.TrimPrefix(cluster.InfrastructureAccount, "aws:"), cluster.Region)
-	err = awsAdapter.createS3Bucket(ctx, bucketName)
-	if err != nil {
-		return err
-	}
-
-	// create or update the etcd stack
-	isEKS := cluster.Provider == api.ZalandoEKSProvider
-	manageEtcdStack := p.manageEtcdStack && !isEKS
-	manageMasterNodes := !isEKS
-
-	if manageEtcdStack {
-		etcdKMSKeyARN, err := awsAdapter.resolveKeyID(ctx, etcdKMSKeyAlias)
-		if err != nil {
-			return err
-		}
-		values["etcd_kms_key_arn"] = etcdKMSKeyARN
-
-		err = createOrUpdateEtcdStack(ctx, logger, channelConfig, cluster, values, etcdKMSKeyARN, awsAdapter, bucketName, instanceTypes)
-		if err != nil {
-			return err
-		}
-	}
-
-	if err = ctx.Err(); err != nil {
-		return err
-	}
-
-	outputs, err := createOrUpdateClusterStack(ctx, channelConfig, cluster, values, awsAdapter, bucketName, instanceTypes)
+// provisionEtcdStack creates or updates the etcd stack and records its KMS key
+// in values.
+func provisionEtcdStack(ctx context.Context, logger *log.Entry, awsAdapter *awsAdapter, cluster *api.Cluster, channelConfig channel.Config, values map[string]interface{}, bucketName string, instanceTypes *awsUtils.InstanceTypes) error {
+	etcdKMSKeyARN, err := awsAdapter.resolveKeyID(ctx, etcdKMSKeyAlias)
 	if err != nil {
 		return err
 	}
-	values[clusterStackOutputKey] = outputs
+	values["etcd_kms_key_arn"] = etcdKMSKeyARN
 
-	if err = ctx.Err(); err != nil {
-		return err
-	}
+	return createOrUpdateEtcdStack(ctx, logger, channelConfig, cluster, values, etcdKMSKeyARN, awsAdapter, bucketName, instanceTypes)
+}
 
-	// EKS only knows its API server and CA after the cluster stack exists.
-	var caData []byte
-	if isEKS {
-		caData, err = p.discoverEKS(ctx, awsAdapter, cluster)
-		if err != nil {
-			return err
-		}
-	}
-
+// configureCluster creates the node pools and applies the manifests on top of
+// the existing infrastructure. For zalando-aws the master node pool is what
+// brings the API server up, EKS already has one from the cluster stack.
+func (p *clusterpyProvisioner) configureCluster(
+	ctx context.Context,
+	logger *log.Entry,
+	awsAdapter *awsAdapter,
+	tokenSource oauth2.TokenSource,
+	cluster *api.Cluster,
+	channelConfig channel.Config,
+	infra *clusterInfra,
+	caData []byte,
+	manageMasterNodes bool,
+) error {
 	if err := cluster.InitOIDCProvider(); err != nil {
 		return err
 	}
 
-	err = applyCFManifests(ctx, logger, awsAdapter, channelConfig, cluster, values, bucketName)
+	deletions, cfDeletions, err := renderDeletions(channelConfig, cluster, infra, awsAdapter)
+	if err != nil {
+		return err
+	}
+
+	err = applyCFManifests(ctx, logger, awsAdapter, channelConfig, cluster, infra.values, infra.bucketName)
 	if err != nil {
 		return err
 	}
 
 	// TODO: having it this late means late feedback on invalid manifests
-	manifests, err := renderManifests(
-		channelConfig,
-		cluster,
-		values,
-		awsAdapter,
-		instanceTypes,
-	)
+	manifests, err := renderManifests(channelConfig, cluster, infra.values, awsAdapter, infra.instanceTypes)
 	if err != nil {
 		return err
 	}
 
-	// provision node pools
-	caNodePoolProvisioner := &AWSNodePoolProvisioner{
-		NodePoolTemplateRenderer: NodePoolTemplateRenderer{
-			awsAdapter:     awsAdapter,
-			config:         channelConfig,
-			cluster:        cluster,
-			bucketName:     bucketName,
-			logger:         logger,
-			encodeUserData: true,
-			instanceTypes:  instanceTypes,
-		},
-		azInfo: azInfoNodes,
-	}
-
-	karpenterProvisioner, err := NewKarpenterNodePoolProvisioner(
-		NodePoolTemplateRenderer{
-			awsAdapter:     awsAdapter,
-			config:         channelConfig,
-			cluster:        cluster,
-			bucketName:     bucketName,
-			logger:         logger,
-			encodeUserData: false,
-			instanceTypes:  instanceTypes,
-		},
-		tokenSource,
-		caData,
-	)
+	caProvisioner, karProvisioner, err := newNodePoolProvisioners(logger, awsAdapter, tokenSource, cluster, channelConfig, infra, caData)
 	if err != nil {
 		return err
 	}
 
 	// group node pools based on their profile e.g. master
-	nodePoolGroups := groupNodePools(
-		logger,
-		cluster,
-		caNodePoolProvisioner,
-		karpenterProvisioner,
-		tokenSource,
-	)
+	nodePoolGroups := groupNodePools(logger, cluster, caProvisioner, karProvisioner, tokenSource)
 
-	updater, err := p.updater(
-		logger,
-		awsAdapter,
-		tokenSource,
-		cluster,
-		caData,
-	)
+	updater, err := p.updater(logger, awsAdapter, tokenSource, cluster, caData)
 	if err != nil {
 		return err
 	}
 
 	if manageMasterNodes {
-		err = nodePoolGroups["masters"].provisionNodePoolGroup(
-			ctx,
-			values,
-			updater,
-			cluster,
-			p.applyOnly,
-		)
+		err = nodePoolGroups["masters"].provisionNodePoolGroup(ctx, infra.values, updater, cluster, p.applyOnly)
 		if err != nil {
 			return err
 		}
 	}
 
-	err = nodePoolGroups["workers"].provisionNodePoolGroup(ctx, values, updater, cluster, p.applyOnly)
+	err = nodePoolGroups["workers"].provisionNodePoolGroup(ctx, infra.values, updater, cluster, p.applyOnly)
 	if err != nil {
 		return err
 	}
 
-	err = p.apply(
-		ctx,
-		logger,
-		tokenSource,
-		cluster,
-		awsAdapter,
-		deletions,
-		cfDeletions,
-		manifests,
-		caData,
-	)
+	err = p.apply(ctx, logger, tokenSource, cluster, awsAdapter, deletions, cfDeletions, manifests, caData)
 	if err != nil {
 		return err
 	}
 
-	if err = nodePoolGroups["karpenterPools"].provisionNodePoolGroup(ctx, values, updater, cluster, p.applyOnly); err != nil {
+	err = nodePoolGroups["karpenterPools"].provisionNodePoolGroup(ctx, infra.values, updater, cluster, p.applyOnly)
+	if err != nil {
 		return err
 	}
 
 	// clean up removed node pools
-	err = caNodePoolProvisioner.Reconcile(ctx, updater)
+	err = caProvisioner.Reconcile(ctx, updater)
 	if err != nil {
 		return err
 	}
-	err = karpenterProvisioner.Reconcile(ctx, updater)
+	return karProvisioner.Reconcile(ctx, updater)
+}
+
+// renderDeletions renders the deletions manifests to find out if they're valid.
+func renderDeletions(channelConfig channel.Config, cluster *api.Cluster, infra *clusterInfra, awsAdapter *awsAdapter) (*deletions, *cfDeletions, error) {
+	deletions, err := parseDeletions(channelConfig, cluster, infra.values, awsAdapter, infra.instanceTypes)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 
-	return nil
+	cfDeletions, err := parseCFDeletions(channelConfig, cluster, infra.values, awsAdapter, infra.instanceTypes)
+	if err != nil {
+		return nil, nil, err
+	}
+	return deletions, cfDeletions, nil
+}
+
+// newNodePoolRenderer returns the template renderer shared by both node pool
+// provisioners; only the user data encoding differs.
+func newNodePoolRenderer(logger *log.Entry, awsAdapter *awsAdapter, cluster *api.Cluster, channelConfig channel.Config, infra *clusterInfra, encodeUserData bool) NodePoolTemplateRenderer {
+	return NodePoolTemplateRenderer{
+		awsAdapter:     awsAdapter,
+		config:         channelConfig,
+		cluster:        cluster,
+		bucketName:     infra.bucketName,
+		logger:         logger,
+		encodeUserData: encodeUserData,
+		instanceTypes:  infra.instanceTypes,
+	}
+}
+
+func newNodePoolProvisioners(logger *log.Entry, awsAdapter *awsAdapter, tokenSource oauth2.TokenSource, cluster *api.Cluster, channelConfig channel.Config, infra *clusterInfra, caData []byte) (*AWSNodePoolProvisioner, *KarpenterNodePoolProvisioner, error) {
+	caProvisioner := &AWSNodePoolProvisioner{
+		NodePoolTemplateRenderer: newNodePoolRenderer(logger, awsAdapter, cluster, channelConfig, infra, true),
+		azInfo:                   infra.azInfoNodes,
+	}
+
+	karProvisioner, err := NewKarpenterNodePoolProvisioner(
+		newNodePoolRenderer(logger, awsAdapter, cluster, channelConfig, infra, false),
+		tokenSource,
+		caData,
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+	return caProvisioner, karProvisioner, nil
 }
 
 func createOrUpdateEtcdStack(
@@ -860,8 +943,9 @@ func selectSubnetIDs(subnets []ec2types.Subnet, tag string) *AZInfo {
 	return &AZInfo{subnets: result}
 }
 
-// Decommission decommissions a cluster provisioned in AWS.
-func (p *clusterpyProvisioner) decommission(
+// deleteCluster deletes the cluster's infrastructure. Cleaning up the
+// Kubernetes side is best effort, failures deleting AWS resources are returned.
+func (p *clusterpyProvisioner) deleteCluster(
 	ctx context.Context,
 	logger *log.Entry,
 	awsAdapter *awsAdapter,
@@ -871,19 +955,44 @@ func (p *clusterpyProvisioner) decommission(
 ) error {
 	logger.Infof("Decommissioning cluster: %s (%s)", cluster.Alias, cluster.ID)
 
-	// scale down kube-system deployments
-	// This is done to ensure controllers stop running so they don't
-	// recreate resources we delete in the next step
+	// stop the controllers so they don't recreate what we delete next
+	p.downscaleKubeSystem(ctx, logger, cluster, tokenSource, caData)
+
+	// the karpenter controller is gone, so clean up its ec2 resources
+	decommissionKarpenterNodes(ctx, logger, awsAdapter, cluster)
+
+	// delete all cluster infrastructure stacks
+	err := p.deleteClusterStacksUntilGone(ctx, awsAdapter, cluster)
+	if err != nil {
+		return err
+	}
+
+	// EKS leaves VPC CNI ENIs behind that block the deletion of the main stack
+	if cluster.Provider == api.ZalandoEKSProvider {
+		if err := awsAdapter.DeleteLeakedAWSVPCCNIENIs(ctx, cluster); err != nil {
+			return err
+		}
+	}
+
+	// delete the main cluster stack
+	err = awsAdapter.DeleteStack(ctx, &cftypes.Stack{StackName: aws.String(cluster.LocalID)})
+	if err != nil {
+		return err
+	}
+
+	if p.removeVolumes {
+		return p.removeEBSVolumesWithRetry(ctx, awsAdapter, cluster)
+	}
+	return nil
+}
+
+// downscaleKubeSystem scales down the kube-system deployments, retrying a few
+// times. This is done to ensure controllers stop running so they don't
+// recreate resources we delete afterwards. A failure is only logged.
+func (p *clusterpyProvisioner) downscaleKubeSystem(ctx context.Context, logger *log.Entry, cluster *api.Cluster, tokenSource oauth2.TokenSource, caData []byte) {
 	err := backoff.Retry(
 		func() error {
-			err := p.downscaleDeployments(
-				ctx,
-				logger,
-				cluster,
-				tokenSource,
-				caData,
-				"kube-system",
-			)
+			err := p.downscaleDeployments(ctx, logger, cluster, tokenSource, caData, "kube-system")
 			if err != nil {
 				logger.Debugf("Failed to downscale deployments, will retry: %s", err.Error())
 			}
@@ -893,20 +1002,26 @@ func (p *clusterpyProvisioner) decommission(
 	if err != nil {
 		logger.Errorf("Unable to downscale the deployments, proceeding anyway: %v", err)
 	}
+}
 
-	// decommission karpenter node-pools, since karpenter controller is decommissioned. we need to clean up ec2 resources
+// decommissionKarpenterNodes terminates the ec2 instances of the karpenter node
+// pools. A failure is only logged.
+func decommissionKarpenterNodes(ctx context.Context, logger *log.Entry, awsAdapter *awsAdapter, cluster *api.Cluster) {
 	ec2Backend := updatestrategy.NewEC2NodePoolBackend(cluster, awsAdapter.config, nil)
-	err = ec2Backend.DecommissionKarpenterNodes(ctx)
+	err := ec2Backend.DecommissionKarpenterNodes(ctx)
 	if err != nil {
 		logger.Errorf("Unable to decommission karpenter node-pools, proceeding anyway: %v", err)
 	}
-	// make E2E tests and deletions less flaky
-	// The problem is that we scale down kube-ingress-aws-controller deployment
-	// and just after that we delete CF stacks, but if the pod
-	// kube-ingress-aws-controller is running, then it breaks the CF deletion.
+}
+
+// deleteClusterStacksUntilGone deletes the cluster's infrastructure stacks and
+// repeats until none are left. This makes E2E tests and deletions less flaky:
+// we scale down kube-ingress-aws-controller and delete the CF stacks right
+// after, but while its pod is still running it breaks the CF deletion.
+func (p *clusterpyProvisioner) deleteClusterStacksUntilGone(ctx context.Context, awsAdapter *awsAdapter, cluster *api.Cluster) error {
+	var err error
 	numberOfStacks := 1
 	for i := 0; i < maxApplyRetries && numberOfStacks != 0; i++ {
-		// delete all cluster infrastructure stacks
 		err = p.deleteClusterStacks(ctx, awsAdapter, cluster)
 		cfstacks, err2 := p.listClusterStacks(ctx, awsAdapter, cluster)
 		if err2 != nil {
@@ -914,40 +1029,19 @@ func (p *clusterpyProvisioner) decommission(
 		}
 		numberOfStacks = len(cfstacks)
 	}
-	if err != nil {
-		return err
-	}
+	return err
+}
 
-	if cluster.Provider == api.ZalandoEKSProvider {
-		if err := awsAdapter.DeleteLeakedAWSVPCCNIENIs(ctx, cluster); err != nil {
-			return err
-		}
-	}
-
-	stack := &cftypes.Stack{
-		StackName: aws.String(cluster.LocalID),
-	}
-
-	// delete the main cluster stack
-	err = awsAdapter.DeleteStack(ctx, stack)
-	if err != nil {
-		return err
-	}
-
-	if p.removeVolumes {
-		backoffCfg := backoff.NewExponentialBackOff()
-		backoffCfg.MaxElapsedTime = defaultMaxRetryTime
-		err = backoff.Retry(
-			func() error {
-				return p.removeEBSVolumes(ctx, awsAdapter, cluster)
-			},
-			backoffCfg)
-		if err != nil {
-			return err
-		}
-	}
-
-	return nil
+// removeEBSVolumesWithRetry deletes the cluster's EBS volumes, retrying while
+// they are still detaching.
+func (p *clusterpyProvisioner) removeEBSVolumesWithRetry(ctx context.Context, awsAdapter *awsAdapter, cluster *api.Cluster) error {
+	backoffCfg := backoff.NewExponentialBackOff()
+	backoffCfg.MaxElapsedTime = defaultMaxRetryTime
+	return backoff.Retry(
+		func() error {
+			return p.removeEBSVolumes(ctx, awsAdapter, cluster)
+		},
+		backoffCfg)
 }
 
 func (p *clusterpyProvisioner) removeEBSVolumes(ctx context.Context, awsAdapter *awsAdapter, cluster *api.Cluster) error {
