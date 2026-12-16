@@ -119,15 +119,15 @@ func New(
 	return p
 }
 
+// Provision creates or updates the cluster.
 func (p *clusterpyProvisioner) Provision(
 	ctx context.Context,
 	logger *log.Entry,
 	cluster *api.Cluster,
 	channelConfig channel.Config,
 ) error {
-	// fail before touching AWS
-	if cluster.Provider != api.ZalandoAWSProvider && cluster.Provider != api.ZalandoEKSProvider {
-		return ErrProviderNotSupported
+	if err := checkProvider(cluster); err != nil {
+		return err
 	}
 
 	awsAdapter, err := p.setupAWSAdapter(ctx, logger, cluster)
@@ -137,16 +137,18 @@ func (p *clusterpyProvisioner) Provision(
 
 	logger.Infof("clusterpy: Prepare for provisioning cluster %s (%s)..", cluster.ID, cluster.LifecycleStatus)
 
+	// EKS has no etcd stack and no master nodes of its own
 	isEKS := cluster.Provider == api.ZalandoEKSProvider
 	manageEtcdStack := p.manageEtcdStack && !isEKS
 	manageMasterNodes := !isEKS
 
+	// create or update the AWS side of the cluster
 	infra, err := p.provisionInfrastructure(ctx, logger, awsAdapter, cluster, channelConfig, manageEtcdStack)
 	if err != nil {
 		return err
 	}
 
-	// EKS only knows its API server and CA after the cluster stack exists.
+	// EKS only knows its API server and CA after the cluster stack exists
 	var caData []byte
 	if isEKS {
 		caData, err = p.discoverEKS(ctx, awsAdapter, cluster)
@@ -155,18 +157,19 @@ func (p *clusterpyProvisioner) Provision(
 		}
 	}
 
+	// set up the nodes and workloads on the now reachable cluster
 	return p.configureCluster(ctx, logger, awsAdapter, p.clusterTokenSource(awsAdapter, cluster), cluster, channelConfig, infra, caData, manageMasterNodes)
 }
 
-// Decommission decommissions a cluster provisioned in AWS.
+// Decommission deletes the cluster. A EKS cluster that no longer exists is
+// treated as already deleted.
 func (p *clusterpyProvisioner) Decommission(
 	ctx context.Context,
 	logger *log.Entry,
 	cluster *api.Cluster,
 ) error {
-	// fail before touching AWS
-	if cluster.Provider != api.ZalandoAWSProvider && cluster.Provider != api.ZalandoEKSProvider {
-		return ErrProviderNotSupported
+	if err := checkProvider(cluster); err != nil {
+		return err
 	}
 
 	awsAdapter, err := p.setupAWSAdapter(ctx, logger, cluster)
@@ -174,10 +177,10 @@ func (p *clusterpyProvisioner) Decommission(
 		return fmt.Errorf("failed to setup AWS Adapter: %v", err)
 	}
 
+	// EKS needs its API server and CA to clean up the Kubernetes side
 	var caData []byte
 	if cluster.Provider == api.ZalandoEKSProvider {
-		var details *EKSClusterDetails
-		details, caData, err = lookupEKSCluster(ctx, awsAdapter, cluster)
+		caData, err = resolveEKSCluster(ctx, awsAdapter, cluster)
 		if isEKSClusterNotFound(err) {
 			logger.Infof("EKS cluster not found: %s", cluster.ID)
 			return nil
@@ -185,10 +188,29 @@ func (p *clusterpyProvisioner) Decommission(
 		if err != nil {
 			return err
 		}
-		cluster.APIServerURL = details.Endpoint
 	}
 
 	return p.decommission(ctx, logger, awsAdapter, p.clusterTokenSource(awsAdapter, cluster), cluster, caData)
+}
+
+// checkProvider fails for providers this provisioner doesn't handle, before
+// anything in AWS is touched.
+func checkProvider(cluster *api.Cluster) error {
+	if cluster.Provider != api.ZalandoAWSProvider && cluster.Provider != api.ZalandoEKSProvider {
+		return ErrProviderNotSupported
+	}
+	return nil
+}
+
+// resolveEKSCluster sets the cluster's API server URL from the EKS cluster and
+// returns its CA data.
+func resolveEKSCluster(ctx context.Context, awsAdapter *awsAdapter, cluster *api.Cluster) ([]byte, error) {
+	details, caData, err := lookupEKSCluster(ctx, awsAdapter, cluster)
+	if err != nil {
+		return nil, err
+	}
+	cluster.APIServerURL = details.Endpoint
+	return caData, nil
 }
 
 // clusterTokenSource returns the token source for talking to the cluster API:
@@ -919,7 +941,8 @@ func selectSubnetIDs(subnets []ec2types.Subnet, tag string) *AZInfo {
 	return &AZInfo{subnets: result}
 }
 
-// Decommission decommissions a cluster provisioned in AWS.
+// decommission deletes the cluster's infrastructure. Cleaning up the
+// Kubernetes side is best effort, failures deleting AWS resources are returned.
 func (p *clusterpyProvisioner) decommission(
 	ctx context.Context,
 	logger *log.Entry,
@@ -930,19 +953,44 @@ func (p *clusterpyProvisioner) decommission(
 ) error {
 	logger.Infof("Decommissioning cluster: %s (%s)", cluster.Alias, cluster.ID)
 
-	// scale down kube-system deployments
-	// This is done to ensure controllers stop running so they don't
-	// recreate resources we delete in the next step
+	// stop the controllers so they don't recreate what we delete next
+	p.downscaleKubeSystem(ctx, logger, cluster, tokenSource, caData)
+
+	// the karpenter controller is gone, so clean up its ec2 resources
+	decommissionKarpenterNodes(ctx, logger, awsAdapter, cluster)
+
+	// delete all cluster infrastructure stacks
+	err := p.deleteClusterStacksUntilGone(ctx, awsAdapter, cluster)
+	if err != nil {
+		return err
+	}
+
+	// EKS leaves VPC CNI ENIs behind that block the deletion of the main stack
+	if cluster.Provider == api.ZalandoEKSProvider {
+		if err := awsAdapter.DeleteLeakedAWSVPCCNIENIs(ctx, cluster); err != nil {
+			return err
+		}
+	}
+
+	// delete the main cluster stack
+	err = awsAdapter.DeleteStack(ctx, &cftypes.Stack{StackName: aws.String(cluster.LocalID)})
+	if err != nil {
+		return err
+	}
+
+	if p.removeVolumes {
+		return p.removeEBSVolumesWithRetry(ctx, awsAdapter, cluster)
+	}
+	return nil
+}
+
+// downscaleKubeSystem scales down the kube-system deployments, retrying a few
+// times. This is done to ensure controllers stop running so they don't
+// recreate resources we delete afterwards. A failure is only logged.
+func (p *clusterpyProvisioner) downscaleKubeSystem(ctx context.Context, logger *log.Entry, cluster *api.Cluster, tokenSource oauth2.TokenSource, caData []byte) {
 	err := backoff.Retry(
 		func() error {
-			err := p.downscaleDeployments(
-				ctx,
-				logger,
-				cluster,
-				tokenSource,
-				caData,
-				"kube-system",
-			)
+			err := p.downscaleDeployments(ctx, logger, cluster, tokenSource, caData, "kube-system")
 			if err != nil {
 				logger.Debugf("Failed to downscale deployments, will retry: %s", err.Error())
 			}
@@ -952,20 +1000,26 @@ func (p *clusterpyProvisioner) decommission(
 	if err != nil {
 		logger.Errorf("Unable to downscale the deployments, proceeding anyway: %v", err)
 	}
+}
 
-	// decommission karpenter node-pools, since karpenter controller is decommissioned. we need to clean up ec2 resources
+// decommissionKarpenterNodes terminates the ec2 instances of the karpenter node
+// pools. A failure is only logged.
+func decommissionKarpenterNodes(ctx context.Context, logger *log.Entry, awsAdapter *awsAdapter, cluster *api.Cluster) {
 	ec2Backend := updatestrategy.NewEC2NodePoolBackend(cluster, awsAdapter.config, nil)
-	err = ec2Backend.DecommissionKarpenterNodes(ctx)
+	err := ec2Backend.DecommissionKarpenterNodes(ctx)
 	if err != nil {
 		logger.Errorf("Unable to decommission karpenter node-pools, proceeding anyway: %v", err)
 	}
-	// make E2E tests and deletions less flaky
-	// The problem is that we scale down kube-ingress-aws-controller deployment
-	// and just after that we delete CF stacks, but if the pod
-	// kube-ingress-aws-controller is running, then it breaks the CF deletion.
+}
+
+// deleteClusterStacksUntilGone deletes the cluster's infrastructure stacks and
+// repeats until none are left. This makes E2E tests and deletions less flaky:
+// we scale down kube-ingress-aws-controller and delete the CF stacks right
+// after, but while its pod is still running it breaks the CF deletion.
+func (p *clusterpyProvisioner) deleteClusterStacksUntilGone(ctx context.Context, awsAdapter *awsAdapter, cluster *api.Cluster) error {
+	var err error
 	numberOfStacks := 1
 	for i := 0; i < maxApplyRetries && numberOfStacks != 0; i++ {
-		// delete all cluster infrastructure stacks
 		err = p.deleteClusterStacks(ctx, awsAdapter, cluster)
 		cfstacks, err2 := p.listClusterStacks(ctx, awsAdapter, cluster)
 		if err2 != nil {
@@ -973,40 +1027,19 @@ func (p *clusterpyProvisioner) decommission(
 		}
 		numberOfStacks = len(cfstacks)
 	}
-	if err != nil {
-		return err
-	}
+	return err
+}
 
-	if cluster.Provider == api.ZalandoEKSProvider {
-		if err := awsAdapter.DeleteLeakedAWSVPCCNIENIs(ctx, cluster); err != nil {
-			return err
-		}
-	}
-
-	stack := &cftypes.Stack{
-		StackName: aws.String(cluster.LocalID),
-	}
-
-	// delete the main cluster stack
-	err = awsAdapter.DeleteStack(ctx, stack)
-	if err != nil {
-		return err
-	}
-
-	if p.removeVolumes {
-		backoffCfg := backoff.NewExponentialBackOff()
-		backoffCfg.MaxElapsedTime = defaultMaxRetryTime
-		err = backoff.Retry(
-			func() error {
-				return p.removeEBSVolumes(ctx, awsAdapter, cluster)
-			},
-			backoffCfg)
-		if err != nil {
-			return err
-		}
-	}
-
-	return nil
+// removeEBSVolumesWithRetry deletes the cluster's EBS volumes, retrying while
+// they are still detaching.
+func (p *clusterpyProvisioner) removeEBSVolumesWithRetry(ctx context.Context, awsAdapter *awsAdapter, cluster *api.Cluster) error {
+	backoffCfg := backoff.NewExponentialBackOff()
+	backoffCfg.MaxElapsedTime = defaultMaxRetryTime
+	return backoff.Retry(
+		func() error {
+			return p.removeEBSVolumes(ctx, awsAdapter, cluster)
+		},
+		backoffCfg)
 }
 
 func (p *clusterpyProvisioner) removeEBSVolumes(ctx context.Context, awsAdapter *awsAdapter, cluster *api.Cluster) error {
