@@ -413,8 +413,10 @@ func (p *clusterpyProvisioner) provision(
 
 	// create or update the etcd stack
 	isEKS := cluster.Provider == api.ZalandoEKSProvider
+	manageEtcdStack := p.manageEtcdStack && !isEKS
+	manageMasterNodes := !isEKS
 
-	if p.manageEtcdStack && !isEKS {
+	if manageEtcdStack {
 		etcdKMSKeyARN, err := awsAdapter.resolveKeyID(ctx, etcdKMSKeyAlias)
 		if err != nil {
 			return err
@@ -522,7 +524,7 @@ func (p *clusterpyProvisioner) provision(
 		return err
 	}
 
-	if !isEKS {
+	if manageMasterNodes {
 		err = nodePoolGroups["masters"].provisionNodePoolGroup(
 			ctx,
 			values,
