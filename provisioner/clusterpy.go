@@ -155,7 +155,7 @@ func (p *clusterpyProvisioner) Provision(
 		}
 	}
 
-	return p.provisionCluster(ctx, logger, awsAdapter, p.clusterTokenSource(awsAdapter, cluster), cluster, channelConfig, infra, caData, manageMasterNodes)
+	return p.configureCluster(ctx, logger, awsAdapter, p.clusterTokenSource(awsAdapter, cluster), cluster, channelConfig, infra, caData, manageMasterNodes)
 }
 
 // Decommission decommissions a cluster provisioned in AWS.
@@ -272,7 +272,7 @@ func (p *clusterpyProvisioner) propagateConfigItemsToNodePools(cluster *api.Clus
 	}
 }
 
-// clusterInfra is what provisionInfrastructure hands over to provisionCluster.
+// clusterInfra is what provisionInfrastructure hands over to configureCluster.
 type clusterInfra struct {
 	instanceTypes *awsUtils.InstanceTypes
 	values        map[string]interface{}
@@ -503,9 +503,9 @@ func provisionEtcdStack(ctx context.Context, logger *log.Entry, awsAdapter *awsA
 	return createOrUpdateEtcdStack(ctx, logger, channelConfig, cluster, values, etcdKMSKeyARN, awsAdapter, bucketName, instanceTypes)
 }
 
-// provisionCluster applies manifests and node pools to a cluster whose
+// configureCluster applies manifests and node pools to a cluster whose
 // infrastructure exists and whose API server is reachable.
-func (p *clusterpyProvisioner) provisionCluster(
+func (p *clusterpyProvisioner) configureCluster(
 	ctx context.Context,
 	logger *log.Entry,
 	awsAdapter *awsAdapter,
