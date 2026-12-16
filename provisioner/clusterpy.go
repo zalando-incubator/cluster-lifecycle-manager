@@ -276,8 +276,6 @@ func (p *clusterpyProvisioner) propagateConfigItemsToNodePools(cluster *api.Clus
 type clusterInfra struct {
 	instanceTypes *awsUtils.InstanceTypes
 	values        map[string]interface{}
-	deletions     *deletions
-	cfDeletions   *cfDeletions
 	bucketName    string
 	azInfoNodes   *AZInfo
 }
@@ -322,18 +320,6 @@ func (p *clusterpyProvisioner) provisionInfrastructure(
 		return nil, err
 	}
 
-	// render the k8s deletions manifests to find out if they're valid
-	deletions, err := parseDeletions(channelConfig, cluster, values, awsAdapter, instanceTypes)
-	if err != nil {
-		return nil, err
-	}
-
-	// render the cf deletions stacks to find out if they're valid
-	cfDeletions, err := parseCFDeletions(channelConfig, cluster, values, awsAdapter, instanceTypes)
-	if err != nil {
-		return nil, err
-	}
-
 	// create S3 bucket with AWS account ID to ensure uniqueness across
 	// accounts
 	bucketName := fmt.Sprintf(clmCFBucketPattern, strings.TrimPrefix(cluster.InfrastructureAccount, "aws:"), cluster.Region)
@@ -366,8 +352,6 @@ func (p *clusterpyProvisioner) provisionInfrastructure(
 	return &clusterInfra{
 		instanceTypes: instanceTypes,
 		values:        values,
-		deletions:     deletions,
-		cfDeletions:   cfDeletions,
 		bucketName:    bucketName,
 		azInfoNodes:   azs.nodes,
 	}, nil
@@ -532,14 +516,25 @@ func (p *clusterpyProvisioner) provisionCluster(
 	caData []byte,
 	manageMasterNodes bool,
 ) error {
-	instanceTypes, values, deletions, cfDeletions, bucketName, azInfoNodes :=
-		infra.instanceTypes, infra.values, infra.deletions, infra.cfDeletions, infra.bucketName, infra.azInfoNodes
+	instanceTypes, values, bucketName, azInfoNodes :=
+		infra.instanceTypes, infra.values, infra.bucketName, infra.azInfoNodes
 
 	if err := cluster.InitOIDCProvider(); err != nil {
 		return err
 	}
 
-	err := applyCFManifests(ctx, logger, awsAdapter, channelConfig, cluster, values, bucketName)
+	// render the deletions to find out if they're valid
+	deletions, err := parseDeletions(channelConfig, cluster, values, awsAdapter, instanceTypes)
+	if err != nil {
+		return err
+	}
+
+	cfDeletions, err := parseCFDeletions(channelConfig, cluster, values, awsAdapter, instanceTypes)
+	if err != nil {
+		return err
+	}
+
+	err = applyCFManifests(ctx, logger, awsAdapter, channelConfig, cluster, values, bucketName)
 	if err != nil {
 		return err
 	}
