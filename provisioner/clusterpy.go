@@ -298,39 +298,12 @@ func (p *clusterpyProvisioner) provisionInfrastructure(
 		return nil, fmt.Errorf("failed to fetch instance types from AWS")
 	}
 
-	err = p.applyDefaultsToManifests(
-		ctx,
-		awsAdapter,
-		cluster,
-		channelConfig,
-		instanceTypes,
-	)
+	err = p.applyDefaultsToManifests(ctx, awsAdapter, cluster, channelConfig, instanceTypes)
 	if err != nil {
 		return nil, err
 	}
 
-	// get VPC information
-	var vpc *ec2types.Vpc
-	vpcID, ok := cluster.ConfigItems[vpcIDConfigItemKey]
-	if !ok { // if vpcID is not defined, autodiscover it
-		vpc, err = awsAdapter.GetDefaultVPC(ctx)
-		if err != nil {
-			return nil, err
-		}
-		vpcID = aws.ToString(vpc.VpcId)
-		cluster.ConfigItems[vpcIDConfigItemKey] = vpcID
-	} else {
-		vpc, err = awsAdapter.GetVPC(ctx, vpcID)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	if err = ctx.Err(); err != nil {
-		return nil, err
-	}
-
-	subnets, err := awsAdapter.GetSubnets(ctx, vpcID)
+	vpc, err := discoverVPC(ctx, awsAdapter, cluster)
 	if err != nil {
 		return nil, err
 	}
@@ -339,87 +312,15 @@ func (p *clusterpyProvisioner) provisionInfrastructure(
 		return nil, err
 	}
 
-	subnets = filterSubnets(subnets, subnetNot(isCustomSubnet))
-
-	// if subnets are defined in the config items, filter the subnet list
-	if subnetIDs, ok := cluster.ConfigItems[subnetsConfigItemKey]; ok {
-		ids := strings.Split(subnetIDs, ",")
-		subnets = filterSubnets(subnets, subnetIDIncluded(ids))
-		if len(subnets) != len(ids) {
-			return nil, fmt.Errorf("invalid or unknown subnets; desired %v", ids)
-		}
-	}
-
-	// find the best subnet for each AZ
-	azInfoLBs := selectSubnetIDs(subnets, subnetELBRoleTagName)
-	azInfoNodes := selectSubnetIDs(subnets, subnetNodeRoleTagName)
-	azInfoIntenalNodes := selectSubnetIDs(subnets, subnetInternalNodeRoleTagName)
-	azInfoPods := selectSubnetIDs(subnets, subnetPodRoleTagName)
-
-	// if availability zones are defined, filter the subnet list
-	if azNames, ok := cluster.ConfigItems[availabilityZonesConfigItemKey]; ok {
-		azInfoLBs = azInfoLBs.RestrictAZs(strings.Split(azNames, ","))
-		azInfoNodes = azInfoNodes.RestrictAZs(strings.Split(azNames, ","))
-		azInfoIntenalNodes = azInfoIntenalNodes.RestrictAZs(strings.Split(azNames, ","))
-	}
-
-	// optional config item to hard-code subnets. This is useful for
-	// migrating between subnets.
-	if _, ok := cluster.ConfigItems[subnetsConfigItemKey]; !ok {
-		cluster.ConfigItems[subnetsConfigItemKey] = azInfoNodes.SubnetsByAZ()[subnetAllAZName]
-	}
-
-	apiURL, err := url.Parse(cluster.APIServerURL)
+	azs, err := selectAZInfos(ctx, awsAdapter, cluster, aws.ToString(vpc.VpcId))
 	if err != nil {
 		return nil, err
 	}
 
-	// TODO: should this be done like this or via a config item?
-	hostedZone, err := util.GetHostedZone(cluster.APIServerURL)
+	values, err := networkValues(ctx, awsAdapter, cluster, vpc, azs)
 	if err != nil {
 		return nil, err
 	}
-
-	certificates, err := awsAdapter.GetCertificates(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	loadBalancerCert, err := certs.FindBestMatchingCertificate(certificates, apiURL.Host)
-	if err != nil {
-		return nil, err
-	}
-
-	vpcIPv6CIDRs := make([]string, 0, len(vpc.Ipv6CidrBlockAssociationSet))
-	for _, ipv6Cidr := range vpc.Ipv6CidrBlockAssociationSet {
-		vpcIPv6CIDRs = append(vpcIPv6CIDRs, aws.ToString(ipv6Cidr.Ipv6CidrBlock))
-	}
-
-	values := map[string]interface{}{
-		subnetsValueKey:             azInfoNodes.SubnetsByAZ(),
-		availabilityZonesValueKey:   azInfoNodes.AvailabilityZones(),
-		subnetIPV6CIDRsKey:          strings.Join(azInfoNodes.SubnetIPv6CIDRs(), ","),
-		"lb_subnets":                azInfoLBs.SubnetsByAZ(),
-		"internal_node_subnets":     azInfoIntenalNodes.SubnetsByAZ(),
-		"pod_subnets":               azInfoPods.SubnetsByAZ(),
-		"hosted_zone":               hostedZone,
-		"load_balancer_certificate": loadBalancerCert.ID(),
-		"vpc_ipv4_cidr":             aws.ToString(vpc.CidrBlock),
-		"vpc_ipv6_cidrs":            vpcIPv6CIDRs,
-	}
-
-	// The number of nodes the node subnets can hold, for clusters where
-	// this is the limit instead of a pod CIDR.
-	usablePercent, err := nodeSubnetsUsablePercent(cluster)
-	if err != nil {
-		return nil, err
-	}
-
-	maxNodes, err := azInfoNodes.MaxNodes(usablePercent)
-	if err != nil {
-		return nil, fmt.Errorf("failed to calculate the max number of nodes of the node subnets: %w", err)
-	}
-	values[nodeSubnetsMaxNodesKey] = maxNodes
 
 	// render the k8s deletions manifests to find out if they're valid
 	deletions, err := parseDeletions(channelConfig, cluster, values, awsAdapter, instanceTypes)
@@ -441,15 +342,8 @@ func (p *clusterpyProvisioner) provisionInfrastructure(
 		return nil, err
 	}
 
-	// create or update the etcd stack
 	if manageEtcdStack {
-		etcdKMSKeyARN, err := awsAdapter.resolveKeyID(ctx, etcdKMSKeyAlias)
-		if err != nil {
-			return nil, err
-		}
-		values["etcd_kms_key_arn"] = etcdKMSKeyARN
-
-		err = createOrUpdateEtcdStack(ctx, logger, channelConfig, cluster, values, etcdKMSKeyARN, awsAdapter, bucketName, instanceTypes)
+		err = provisionEtcdStack(ctx, logger, awsAdapter, cluster, channelConfig, values, bucketName, instanceTypes)
 		if err != nil {
 			return nil, err
 		}
@@ -475,8 +369,154 @@ func (p *clusterpyProvisioner) provisionInfrastructure(
 		deletions:     deletions,
 		cfDeletions:   cfDeletions,
 		bucketName:    bucketName,
-		azInfoNodes:   azInfoNodes,
+		azInfoNodes:   azs.nodes,
 	}, nil
+}
+
+// discoverVPC returns the cluster's VPC, falling back to the default VPC
+// (and recording its ID in the config items) when none is configured.
+func discoverVPC(ctx context.Context, awsAdapter *awsAdapter, cluster *api.Cluster) (*ec2types.Vpc, error) {
+	vpcID, ok := cluster.ConfigItems[vpcIDConfigItemKey]
+	if ok {
+		return awsAdapter.GetVPC(ctx, vpcID)
+	}
+
+	vpc, err := awsAdapter.GetDefaultVPC(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cluster.ConfigItems[vpcIDConfigItemKey] = aws.ToString(vpc.VpcId)
+	return vpc, nil
+}
+
+// azInfos holds the best subnet of each AZ for every subnet role.
+type azInfos struct {
+	lbs, nodes, internalNodes, pods *AZInfo
+}
+
+// selectAZInfos picks the subnets of the VPC for each role, honoring the
+// subnets and availability zones config items.
+func selectAZInfos(ctx context.Context, awsAdapter *awsAdapter, cluster *api.Cluster, vpcID string) (*azInfos, error) {
+	subnets, err := awsAdapter.GetSubnets(ctx, vpcID)
+	if err != nil {
+		return nil, err
+	}
+
+	if err = ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	subnets = filterSubnets(subnets, subnetNot(isCustomSubnet))
+
+	// if subnets are defined in the config items, filter the subnet list
+	if subnetIDs, ok := cluster.ConfigItems[subnetsConfigItemKey]; ok {
+		ids := strings.Split(subnetIDs, ",")
+		subnets = filterSubnets(subnets, subnetIDIncluded(ids))
+		if len(subnets) != len(ids) {
+			return nil, fmt.Errorf("invalid or unknown subnets; desired %v", ids)
+		}
+	}
+
+	// find the best subnet for each AZ
+	azs := &azInfos{
+		lbs:           selectSubnetIDs(subnets, subnetELBRoleTagName),
+		nodes:         selectSubnetIDs(subnets, subnetNodeRoleTagName),
+		internalNodes: selectSubnetIDs(subnets, subnetInternalNodeRoleTagName),
+		pods:          selectSubnetIDs(subnets, subnetPodRoleTagName),
+	}
+
+	// if availability zones are defined, filter the subnet list
+	if azNames, ok := cluster.ConfigItems[availabilityZonesConfigItemKey]; ok {
+		names := strings.Split(azNames, ",")
+		azs.lbs = azs.lbs.RestrictAZs(names)
+		azs.nodes = azs.nodes.RestrictAZs(names)
+		azs.internalNodes = azs.internalNodes.RestrictAZs(names)
+	}
+
+	// optional config item to hard-code subnets. This is useful for
+	// migrating between subnets.
+	if _, ok := cluster.ConfigItems[subnetsConfigItemKey]; !ok {
+		cluster.ConfigItems[subnetsConfigItemKey] = azs.nodes.SubnetsByAZ()[subnetAllAZName]
+	}
+
+	return azs, nil
+}
+
+// findLoadBalancerCertID returns the ID of the certificate that best matches
+// the API server host.
+func findLoadBalancerCertID(ctx context.Context, awsAdapter *awsAdapter, apiServerURL string) (string, error) {
+	apiURL, err := url.Parse(apiServerURL)
+	if err != nil {
+		return "", err
+	}
+
+	certificates, err := awsAdapter.GetCertificates(ctx)
+	if err != nil {
+		return "", err
+	}
+
+	cert, err := certs.FindBestMatchingCertificate(certificates, apiURL.Host)
+	if err != nil {
+		return "", err
+	}
+	return cert.ID(), nil
+}
+
+// networkValues builds the template values describing the cluster's network.
+func networkValues(ctx context.Context, awsAdapter *awsAdapter, cluster *api.Cluster, vpc *ec2types.Vpc, azs *azInfos) (map[string]interface{}, error) {
+	// TODO: should this be done like this or via a config item?
+	hostedZone, err := util.GetHostedZone(cluster.APIServerURL)
+	if err != nil {
+		return nil, err
+	}
+
+	loadBalancerCertID, err := findLoadBalancerCertID(ctx, awsAdapter, cluster.APIServerURL)
+	if err != nil {
+		return nil, err
+	}
+
+	vpcIPv6CIDRs := make([]string, 0, len(vpc.Ipv6CidrBlockAssociationSet))
+	for _, ipv6Cidr := range vpc.Ipv6CidrBlockAssociationSet {
+		vpcIPv6CIDRs = append(vpcIPv6CIDRs, aws.ToString(ipv6Cidr.Ipv6CidrBlock))
+	}
+
+	// The number of nodes the node subnets can hold, for clusters where
+	// this is the limit instead of a pod CIDR.
+	usablePercent, err := nodeSubnetsUsablePercent(cluster)
+	if err != nil {
+		return nil, err
+	}
+
+	maxNodes, err := azs.nodes.MaxNodes(usablePercent)
+	if err != nil {
+		return nil, fmt.Errorf("failed to calculate the max number of nodes of the node subnets: %w", err)
+	}
+
+	return map[string]interface{}{
+		subnetsValueKey:             azs.nodes.SubnetsByAZ(),
+		availabilityZonesValueKey:   azs.nodes.AvailabilityZones(),
+		subnetIPV6CIDRsKey:          strings.Join(azs.nodes.SubnetIPv6CIDRs(), ","),
+		"lb_subnets":                azs.lbs.SubnetsByAZ(),
+		"internal_node_subnets":     azs.internalNodes.SubnetsByAZ(),
+		"pod_subnets":               azs.pods.SubnetsByAZ(),
+		"hosted_zone":               hostedZone,
+		"load_balancer_certificate": loadBalancerCertID,
+		"vpc_ipv4_cidr":             aws.ToString(vpc.CidrBlock),
+		"vpc_ipv6_cidrs":            vpcIPv6CIDRs,
+		nodeSubnetsMaxNodesKey:      maxNodes,
+	}, nil
+}
+
+// provisionEtcdStack creates or updates the etcd stack and records its KMS key
+// in values.
+func provisionEtcdStack(ctx context.Context, logger *log.Entry, awsAdapter *awsAdapter, cluster *api.Cluster, channelConfig channel.Config, values map[string]interface{}, bucketName string, instanceTypes *awsUtils.InstanceTypes) error {
+	etcdKMSKeyARN, err := awsAdapter.resolveKeyID(ctx, etcdKMSKeyAlias)
+	if err != nil {
+		return err
+	}
+	values["etcd_kms_key_arn"] = etcdKMSKeyARN
+
+	return createOrUpdateEtcdStack(ctx, logger, channelConfig, cluster, values, etcdKMSKeyARN, awsAdapter, bucketName, instanceTypes)
 }
 
 // provisionCluster applies manifests and node pools to a cluster whose
