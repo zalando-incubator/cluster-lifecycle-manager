@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -210,5 +211,47 @@ func TestUpdateLifeCycleStatus(t *testing.T) {
 			tc.status.NextVersion,
 			clusterInRegistry.Status.NextVersion,
 		)
+	}
+}
+
+// A single provider is sent to the registry, so it does not return the
+// clusters of all other providers.
+func TestListClustersFiltersByASingleProviderOnTheServer(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		providers []string
+		want      string
+	}{
+		{"one provider", []string{"zalando-nebius"}, "zalando-nebius"},
+		{"no provider", nil, ""},
+		// the registry takes one provider: with two, the filter stays on the client
+		{"two providers", []string{"zalando-aws", "zalando-eks"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotProvider string
+			var queried bool
+			mux := http.NewServeMux()
+			mux.HandleFunc("/kubernetes-clusters", func(res http.ResponseWriter, req *http.Request) {
+				queried = true
+				gotProvider = req.URL.Query().Get("provider")
+				res.Header().Set("Content-Type", "application/json")
+				_, _ = res.Write([]byte(`{"items":[]}`))
+			})
+			mux.HandleFunc("/infrastructure-accounts", func(res http.ResponseWriter, _ *http.Request) {
+				res.Header().Set("Content-Type", "application/json")
+				_, _ = res.Write([]byte(`{"items":[]}`))
+			})
+			ts := httptest.NewServer(mux)
+			defer ts.Close()
+
+			u, err := url.Parse(ts.URL)
+			require.NoError(t, err)
+			reg := NewHTTPRegistry(u, oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "token"}), nil)
+
+			_, err = reg.ListClusters(Filter{Providers: tc.providers})
+			require.NoError(t, err)
+			require.True(t, queried)
+			require.Equal(t, tc.want, gotProvider)
+		})
 	}
 }
