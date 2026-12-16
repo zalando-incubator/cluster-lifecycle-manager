@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 	_ "net/http/pprof"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/aws/retry"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/go-logr/logr"
 	log "github.com/sirupsen/logrus"
 	"github.com/zalando-incubator/cluster-lifecycle-manager/api"
 	"github.com/zalando-incubator/cluster-lifecycle-manager/channel"
@@ -25,6 +27,7 @@ import (
 	"github.com/zalando-incubator/cluster-lifecycle-manager/provisioner"
 	"github.com/zalando-incubator/cluster-lifecycle-manager/registry"
 	"golang.org/x/oauth2"
+	ctrlLog "sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 var (
@@ -85,9 +88,14 @@ func main() {
 
 	cmd := cfg.ParseFlags()
 
+	level := slog.LevelInfo
 	if cfg.Debug {
 		log.SetLevel(log.DebugLevel)
+		level = slog.LevelDebug
 	}
+	ctrlLog.SetLogger(logr.FromSlogHandler(
+		slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}),
+	))
 
 	var registryTokenSource, clusterTokenSource oauth2.TokenSource
 
