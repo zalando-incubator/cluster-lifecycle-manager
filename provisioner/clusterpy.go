@@ -308,6 +308,7 @@ func (p *clusterpyProvisioner) provisionInfrastructure(
 		return nil, err
 	}
 
+	// stop here if the run was cancelled, before looking up subnets
 	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -340,6 +341,7 @@ func (p *clusterpyProvisioner) provisionInfrastructure(
 		}
 	}
 
+	// stop here if the run was cancelled, before touching the cluster stack
 	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -351,6 +353,7 @@ func (p *clusterpyProvisioner) provisionInfrastructure(
 	}
 	values[clusterStackOutputKey] = outputs
 
+	// don't hand over to configureCluster if the run was cancelled meanwhile
 	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
