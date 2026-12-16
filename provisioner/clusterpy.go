@@ -190,7 +190,7 @@ func (p *clusterpyProvisioner) Decommission(
 		}
 	}
 
-	return p.decommission(ctx, logger, awsAdapter, p.clusterTokenSource(awsAdapter, cluster), cluster, caData)
+	return p.deleteCluster(ctx, logger, awsAdapter, p.clusterTokenSource(awsAdapter, cluster), cluster, caData)
 }
 
 // checkProvider fails for providers this provisioner doesn't handle, before
@@ -941,9 +941,9 @@ func selectSubnetIDs(subnets []ec2types.Subnet, tag string) *AZInfo {
 	return &AZInfo{subnets: result}
 }
 
-// decommission deletes the cluster's infrastructure. Cleaning up the
+// deleteCluster deletes the cluster's infrastructure. Cleaning up the
 // Kubernetes side is best effort, failures deleting AWS resources are returned.
-func (p *clusterpyProvisioner) decommission(
+func (p *clusterpyProvisioner) deleteCluster(
 	ctx context.Context,
 	logger *log.Entry,
 	awsAdapter *awsAdapter,
