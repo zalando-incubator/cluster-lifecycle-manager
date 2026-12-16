@@ -48,7 +48,7 @@ func (p *kubernetesApplyProvisioner) Provision(ctx context.Context, logger *log.
 	if err := p.prepareConfig(ctx, cluster, channelConfig, nil, nil); err != nil {
 		return err
 	}
-	return p.provisionPrepared(ctx, logger, cluster, channelConfig, map[string]interface{}{}, nil, nil)
+	return p.provisionPrepared(ctx, logger, cluster, channelConfig, map[string]interface{}{}, nil, nil, nil)
 }
 
 func (p *kubernetesApplyProvisioner) prepareConfig(ctx context.Context, cluster *api.Cluster, channelConfig channel.Config, adapter *awsAdapter, instanceTypes *awsUtils.InstanceTypes) error {
@@ -100,7 +100,7 @@ func (p *kubernetesApplyProvisioner) prepareConfig(ctx context.Context, cluster 
 	return nil
 }
 
-func (p *kubernetesApplyProvisioner) provisionPrepared(ctx context.Context, logger *log.Entry, cluster *api.Cluster, channelConfig channel.Config, values map[string]interface{}, adapter *awsAdapter, instanceTypes *awsUtils.InstanceTypes) error {
+func (p *kubernetesApplyProvisioner) provisionPrepared(ctx context.Context, logger *log.Entry, cluster *api.Cluster, channelConfig channel.Config, values map[string]interface{}, adapter *awsAdapter, instanceTypes *awsUtils.InstanceTypes, clientCluster *api.Cluster) error {
 	deletions, err := parseDeletions(channelConfig, cluster, values, adapter, instanceTypes)
 	if err != nil {
 		return err
@@ -119,7 +119,10 @@ func (p *kubernetesApplyProvisioner) provisionPrepared(ctx context.Context, logg
 	if p.newClient == nil {
 		return fmt.Errorf("no Kubernetes client factory configured for provider %s", p.provider)
 	}
-	client, err := p.newClient(ctx, cluster)
+	if clientCluster == nil {
+		clientCluster = cluster
+	}
+	client, err := p.newClient(ctx, clientCluster)
 	if err != nil {
 		return err
 	}

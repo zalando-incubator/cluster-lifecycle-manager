@@ -124,11 +124,11 @@ func TestNebiusClusterStackBeforeKubernetes(t *testing.T) {
 		require.Same(t, cluster, got)
 		return &recordingClient{&recordingApplier{events: &events}, &recordingDeleter{events: &events}}, nil
 	}
-	config := nebiusStackConfig(t, "AWSTemplateFormatVersion: '2010-09-09'\nDescription: '{{ .Cluster.ConfigItems.stack_value }}'\nResources: {}\n")
+	config := nebiusStackConfig(t, "AWSTemplateFormatVersion: '2010-09-09'\nDescription: '{{ .Cluster.ConfigItems.stack_value }}-{{ .Values.NebiusClusterID }}'\nResources: {}\n")
 	require.NoError(t, p.Provision(context.Background(), log.NewEntry(log.New()), cluster, config))
 	require.Equal(t, []string{"stack", "delete:from-stack-pre", "apply:from-stack", "delete:from-stack-post"}, events)
 	require.Equal(t, "my-cluster", aws.ToString(cf.created.StackName))
-	require.Contains(t, aws.ToString(cf.created.TemplateBody), "decrypted-default")
+	require.Contains(t, aws.ToString(cf.created.TemplateBody), "decrypted-default-nebius-test")
 	require.Contains(t, cf.created.Capabilities, cftypes.CapabilityCapabilityNamedIam)
 	require.Empty(t, s3.buckets)
 	require.Empty(t, s3.uploads)
