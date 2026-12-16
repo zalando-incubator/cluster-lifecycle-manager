@@ -516,140 +516,112 @@ func (p *clusterpyProvisioner) provisionCluster(
 	caData []byte,
 	manageMasterNodes bool,
 ) error {
-	instanceTypes, values, bucketName, azInfoNodes :=
-		infra.instanceTypes, infra.values, infra.bucketName, infra.azInfoNodes
-
 	if err := cluster.InitOIDCProvider(); err != nil {
 		return err
 	}
 
-	// render the deletions to find out if they're valid
-	deletions, err := parseDeletions(channelConfig, cluster, values, awsAdapter, instanceTypes)
+	deletions, cfDeletions, err := renderDeletions(channelConfig, cluster, infra, awsAdapter)
 	if err != nil {
 		return err
 	}
 
-	cfDeletions, err := parseCFDeletions(channelConfig, cluster, values, awsAdapter, instanceTypes)
-	if err != nil {
-		return err
-	}
-
-	err = applyCFManifests(ctx, logger, awsAdapter, channelConfig, cluster, values, bucketName)
+	err = applyCFManifests(ctx, logger, awsAdapter, channelConfig, cluster, infra.values, infra.bucketName)
 	if err != nil {
 		return err
 	}
 
 	// TODO: having it this late means late feedback on invalid manifests
-	manifests, err := renderManifests(
-		channelConfig,
-		cluster,
-		values,
-		awsAdapter,
-		instanceTypes,
-	)
+	manifests, err := renderManifests(channelConfig, cluster, infra.values, awsAdapter, infra.instanceTypes)
 	if err != nil {
 		return err
 	}
 
-	// provision node pools
-	caNodePoolProvisioner := &AWSNodePoolProvisioner{
-		NodePoolTemplateRenderer: NodePoolTemplateRenderer{
-			awsAdapter:     awsAdapter,
-			config:         channelConfig,
-			cluster:        cluster,
-			bucketName:     bucketName,
-			logger:         logger,
-			encodeUserData: true,
-			instanceTypes:  instanceTypes,
-		},
-		azInfo: azInfoNodes,
-	}
-
-	karpenterProvisioner, err := NewKarpenterNodePoolProvisioner(
-		NodePoolTemplateRenderer{
-			awsAdapter:     awsAdapter,
-			config:         channelConfig,
-			cluster:        cluster,
-			bucketName:     bucketName,
-			logger:         logger,
-			encodeUserData: false,
-			instanceTypes:  instanceTypes,
-		},
-		tokenSource,
-		caData,
-	)
+	caProvisioner, karProvisioner, err := newNodePoolProvisioners(logger, awsAdapter, tokenSource, cluster, channelConfig, infra, caData)
 	if err != nil {
 		return err
 	}
 
 	// group node pools based on their profile e.g. master
-	nodePoolGroups := groupNodePools(
-		logger,
-		cluster,
-		caNodePoolProvisioner,
-		karpenterProvisioner,
-		tokenSource,
-	)
+	nodePoolGroups := groupNodePools(logger, cluster, caProvisioner, karProvisioner, tokenSource)
 
-	updater, err := p.updater(
-		logger,
-		awsAdapter,
-		tokenSource,
-		cluster,
-		caData,
-	)
+	updater, err := p.updater(logger, awsAdapter, tokenSource, cluster, caData)
 	if err != nil {
 		return err
 	}
 
 	if manageMasterNodes {
-		err = nodePoolGroups["masters"].provisionNodePoolGroup(
-			ctx,
-			values,
-			updater,
-			cluster,
-			p.applyOnly,
-		)
+		err = nodePoolGroups["masters"].provisionNodePoolGroup(ctx, infra.values, updater, cluster, p.applyOnly)
 		if err != nil {
 			return err
 		}
 	}
 
-	err = nodePoolGroups["workers"].provisionNodePoolGroup(ctx, values, updater, cluster, p.applyOnly)
+	err = nodePoolGroups["workers"].provisionNodePoolGroup(ctx, infra.values, updater, cluster, p.applyOnly)
 	if err != nil {
 		return err
 	}
 
-	err = p.apply(
-		ctx,
-		logger,
-		tokenSource,
-		cluster,
-		awsAdapter,
-		deletions,
-		cfDeletions,
-		manifests,
-		caData,
-	)
+	err = p.apply(ctx, logger, tokenSource, cluster, awsAdapter, deletions, cfDeletions, manifests, caData)
 	if err != nil {
 		return err
 	}
 
-	if err = nodePoolGroups["karpenterPools"].provisionNodePoolGroup(ctx, values, updater, cluster, p.applyOnly); err != nil {
+	err = nodePoolGroups["karpenterPools"].provisionNodePoolGroup(ctx, infra.values, updater, cluster, p.applyOnly)
+	if err != nil {
 		return err
 	}
 
 	// clean up removed node pools
-	err = caNodePoolProvisioner.Reconcile(ctx, updater)
+	err = caProvisioner.Reconcile(ctx, updater)
 	if err != nil {
 		return err
 	}
-	err = karpenterProvisioner.Reconcile(ctx, updater)
+	return karProvisioner.Reconcile(ctx, updater)
+}
+
+// renderDeletions renders the deletions manifests to find out if they're valid.
+func renderDeletions(channelConfig channel.Config, cluster *api.Cluster, infra *clusterInfra, awsAdapter *awsAdapter) (*deletions, *cfDeletions, error) {
+	deletions, err := parseDeletions(channelConfig, cluster, infra.values, awsAdapter, infra.instanceTypes)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 
-	return nil
+	cfDeletions, err := parseCFDeletions(channelConfig, cluster, infra.values, awsAdapter, infra.instanceTypes)
+	if err != nil {
+		return nil, nil, err
+	}
+	return deletions, cfDeletions, nil
+}
+
+// newNodePoolRenderer returns the template renderer shared by both node pool
+// provisioners; only the user data encoding differs.
+func newNodePoolRenderer(logger *log.Entry, awsAdapter *awsAdapter, cluster *api.Cluster, channelConfig channel.Config, infra *clusterInfra, encodeUserData bool) NodePoolTemplateRenderer {
+	return NodePoolTemplateRenderer{
+		awsAdapter:     awsAdapter,
+		config:         channelConfig,
+		cluster:        cluster,
+		bucketName:     infra.bucketName,
+		logger:         logger,
+		encodeUserData: encodeUserData,
+		instanceTypes:  infra.instanceTypes,
+	}
+}
+
+func newNodePoolProvisioners(logger *log.Entry, awsAdapter *awsAdapter, tokenSource oauth2.TokenSource, cluster *api.Cluster, channelConfig channel.Config, infra *clusterInfra, caData []byte) (*AWSNodePoolProvisioner, *KarpenterNodePoolProvisioner, error) {
+	caProvisioner := &AWSNodePoolProvisioner{
+		NodePoolTemplateRenderer: newNodePoolRenderer(logger, awsAdapter, cluster, channelConfig, infra, true),
+		azInfo:                   infra.azInfoNodes,
+	}
+
+	karProvisioner, err := NewKarpenterNodePoolProvisioner(
+		newNodePoolRenderer(logger, awsAdapter, cluster, channelConfig, infra, false),
+		tokenSource,
+		caData,
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+	return caProvisioner, karProvisioner, nil
 }
 
 func createOrUpdateEtcdStack(
