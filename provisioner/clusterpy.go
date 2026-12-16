@@ -296,11 +296,13 @@ func (p *clusterpyProvisioner) provisionInfrastructure(
 		return nil, fmt.Errorf("failed to fetch instance types from AWS")
 	}
 
+	// fill in the cluster's config item defaults
 	err = p.applyDefaultsToManifests(ctx, awsAdapter, cluster, channelConfig, instanceTypes)
 	if err != nil {
 		return nil, err
 	}
 
+	// get VPC information
 	vpc, err := discoverVPC(ctx, awsAdapter, cluster)
 	if err != nil {
 		return nil, err
@@ -310,11 +312,13 @@ func (p *clusterpyProvisioner) provisionInfrastructure(
 		return nil, err
 	}
 
+	// pick the subnets of the VPC for each role
 	azs, err := selectAZInfos(ctx, awsAdapter, cluster, aws.ToString(vpc.VpcId))
 	if err != nil {
 		return nil, err
 	}
 
+	// build the template values describing the network
 	values, err := networkValues(ctx, awsAdapter, cluster, vpc, azs)
 	if err != nil {
 		return nil, err
@@ -328,6 +332,7 @@ func (p *clusterpyProvisioner) provisionInfrastructure(
 		return nil, err
 	}
 
+	// create or update the etcd stack
 	if manageEtcdStack {
 		err = provisionEtcdStack(ctx, logger, awsAdapter, cluster, channelConfig, values, bucketName, instanceTypes)
 		if err != nil {
@@ -339,6 +344,7 @@ func (p *clusterpyProvisioner) provisionInfrastructure(
 		return nil, err
 	}
 
+	// create or update the cluster stack and expose its outputs to the templates
 	outputs, err := createOrUpdateClusterStack(ctx, channelConfig, cluster, values, awsAdapter, bucketName, instanceTypes)
 	if err != nil {
 		return nil, err
