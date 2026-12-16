@@ -157,7 +157,8 @@ func (p *clusterpyProvisioner) Provision(
 		}
 	}
 
-	// set up the nodes and workloads on the now reachable cluster
+	// create the node pools and apply the manifests; for zalando-aws the master
+	// node pool is what brings the API server up, EKS already has one
 	return p.configureCluster(ctx, logger, awsAdapter, p.clusterTokenSource(awsAdapter, cluster), cluster, channelConfig, infra, caData, manageMasterNodes)
 }
 
@@ -534,8 +535,9 @@ func provisionEtcdStack(ctx context.Context, logger *log.Entry, awsAdapter *awsA
 	return createOrUpdateEtcdStack(ctx, logger, channelConfig, cluster, values, etcdKMSKeyARN, awsAdapter, bucketName, instanceTypes)
 }
 
-// configureCluster applies manifests and node pools to a cluster whose
-// infrastructure exists and whose API server is reachable.
+// configureCluster creates the node pools and applies the manifests on top of
+// the existing infrastructure. For zalando-aws the master node pool is what
+// brings the API server up, EKS already has one from the cluster stack.
 func (p *clusterpyProvisioner) configureCluster(
 	ctx context.Context,
 	logger *log.Entry,
