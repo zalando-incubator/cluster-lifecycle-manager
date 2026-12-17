@@ -53,7 +53,7 @@ if [ "$1" = output ]; then echo '"mk8scluster-created"'; fi
 	require.NoError(t, err)
 	p := NewNebiusProvisioner(nil, "", nil, creds, false).(*NebiusProvisioner)
 	cluster := &api.Cluster{ID: "registry-id", Alias: "my-cluster", NodePools: []*api.NodePool{testNebiusCPUPool(), testNebiusGPUPool()}, ConfigItems: map[string]string{
-		"nebius_tofu_state_bucket": "state-bucket", "nebius_tofu_state_region": "eu-central-1", "nebius_tofu_variables": `{"project_id":"project-1"}`,
+		"nebius_tofu_state_bucket": "state-bucket", "nebius_tofu_state_region": "eu-central-1", "nebius_project_id": "project-1", "nebius_public_endpoint_allowed_cidrs": "192.0.2.0/24, 2001:db8::/32",
 	}}
 	adapter := &awsAdapter{config: aws.Config{Credentials: credentials.NewStaticCredentialsProvider("key", "secret", "token")}}
 	id, err := p.provisionTofu(context.Background(), log.NewEntry(log.New()), adapter, cluster, config, nil)
@@ -62,13 +62,15 @@ if [ "$1" = output ]; then echo '"mk8scluster-created"'; fi
 	varsBytes, err := os.ReadFile(varsFile)
 	require.NoError(t, err)
 	var vars struct {
-		ClusterName string                        `json:"cluster_name"`
-		ProjectID   string                        `json:"project_id"`
-		NodePools   map[string]nebiusTofuNodePool `json:"node_pools"`
+		ClusterName  string                        `json:"cluster_name"`
+		ProjectID    string                        `json:"project_id"`
+		AllowedCIDRs []string                      `json:"public_endpoint_allowed_cidrs"`
+		NodePools    map[string]nebiusTofuNodePool `json:"node_pools"`
 	}
 	require.NoError(t, json.Unmarshal(varsBytes, &vars))
 	require.Equal(t, "my-cluster", vars.ClusterName)
 	require.Equal(t, "project-1", vars.ProjectID)
+	require.Equal(t, []string{"192.0.2.0/24", "2001:db8::/32"}, vars.AllowedCIDRs)
 	require.Equal(t, nebiusTofuNodePool{Kind: "cpu", Platform: "cpu-d3", Preset: "4vcpu-16gb", MinSize: 1, MaxSize: 3, DiskSizeGiB: 128}, vars.NodePools["cpu-1"])
 	require.Equal(t, nebiusTofuNodePool{Kind: "gpu", Platform: "gpu-h200-sxm", Preset: "1gpu-16vcpu-200gb", MinSize: 0, MaxSize: 2, DiskSizeGiB: 256, GPUDRA: false, GPUDriversPreset: aws.String("cuda13.0")}, vars.NodePools["gpu-1"])
 	require.NotContains(t, string(varsBytes), "pool-secret")
@@ -204,6 +206,33 @@ func TestNebiusTofuInvalidNodePoolStopsBeforeInitialization(t *testing.T) {
 	// A nil config and adapter also ensure validation does not start OpenTofu.
 	_, err := p.provisionTofu(context.Background(), log.NewEntry(log.New()), nil, cluster, nil, nil)
 	require.ErrorContains(t, err, "exactly one nonempty preset")
+}
+
+func TestNebiusTofuInvalidCIDRStopsBeforeInitialization(t *testing.T) {
+	credentialsFile := filepath.Join(t.TempDir(), "credentials.json")
+	require.NoError(t, os.WriteFile(credentialsFile, []byte("{}"), 0600))
+	p := NewNebiusProvisioner(nil, "", nil, credentialsFile, false).(*NebiusProvisioner)
+	cluster := &api.Cluster{Alias: "test", NodePools: []*api.NodePool{testNebiusCPUPool()}, ConfigItems: map[string]string{
+		"nebius_tofu_state_bucket": "bucket", "nebius_tofu_state_region": "region", "nebius_public_endpoint_allowed_cidrs": "not-a-cidr",
+	}}
+	_, err := p.provisionTofu(context.Background(), log.NewEntry(log.New()), nil, cluster, nil, nil)
+	require.ErrorContains(t, err, "nebius_public_endpoint_allowed_cidrs")
+}
+
+func TestNebiusTofuChannelDefaultConfigItems(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "cluster"), 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "cluster/config-defaults.yaml"), []byte("nebius_project_id: channel-project\n"), 0600))
+	config, err := channel.NewSimpleConfig("main", dir, false)
+	require.NoError(t, err)
+	p := NewNebiusProvisioner(nil, "", nil, "", false).(*NebiusProvisioner)
+	cluster := &api.Cluster{Alias: "test", NodePools: []*api.NodePool{testNebiusCPUPool()}, ConfigItems: map[string]string{
+		"nebius_tofu_variables": "not JSON",
+	}}
+	require.NoError(t, p.apply.prepareConfig(context.Background(), cluster, config, nil, nil))
+	vars, err := nebiusTofuVariables(cluster)
+	require.NoError(t, err)
+	require.Equal(t, "channel-project", vars["project_id"])
 }
 
 func TestNebiusTofuRejectsChannelWithoutNodePoolsInput(t *testing.T) {

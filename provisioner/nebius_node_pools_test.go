@@ -24,7 +24,7 @@ func testNebiusGPUPool() *api.NodePool {
 
 func TestNebiusTofuVariablesFromNodePools(t *testing.T) {
 	cluster := &api.Cluster{Alias: "cluster", NodePools: []*api.NodePool{testNebiusCPUPool(), testNebiusGPUPool()}, ConfigItems: map[string]string{
-		"nebius_tofu_variables": `{"cluster_name":"override","project_id":"project"}`,
+		"nebius_cluster_name": "override", "nebius_project_id": "project",
 	}}
 	vars, err := nebiusTofuVariables(cluster)
 	require.NoError(t, err)
@@ -43,6 +43,71 @@ func TestNebiusTofuVariablesFromNodePools(t *testing.T) {
 	gpu := vars["node_pools"].(map[string]nebiusTofuNodePool)["gpu-1"]
 	require.True(t, gpu.GPUDRA)
 	require.Nil(t, gpu.GPUDriversPreset)
+}
+
+func TestNebiusTofuVariablesFromIndividualConfigItems(t *testing.T) {
+	cluster := &api.Cluster{Alias: "original", NodePools: []*api.NodePool{testNebiusCPUPool()}, ConfigItems: map[string]string{
+		"nebius_project_id":                    "new-project",
+		"nebius_cluster_name":                  "new-name",
+		"nebius_kubernetes_version":            "1.36",
+		"nebius_subnet_id":                     "subnet-example",
+		"nebius_public_endpoint_allowed_cidrs": " 192.0.2.0/24, 2001:db8::/32 ",
+		"nebius_oidc_providers":                `[{"name":"example","url":"https://issuer.example","audiences":["nebius-k8s"],"username_claim":"sub","username_prefix":"example:"}]`,
+		"unrelated_secret":                     "cluster-secret",
+	}}
+	vars, err := nebiusTofuVariables(cluster)
+	require.NoError(t, err)
+	require.Equal(t, "new-project", vars["project_id"])
+	require.Equal(t, "new-name", vars["cluster_name"])
+	require.Equal(t, "1.36", vars["kubernetes_version"])
+	require.Equal(t, "subnet-example", vars["subnet_id"])
+	require.Equal(t, []string{"192.0.2.0/24", "2001:db8::/32"}, vars["public_endpoint_allowed_cidrs"])
+	require.Equal(t, []map[string]any{{"name": "example", "url": "https://issuer.example", "audiences": []any{"nebius-k8s"}, "username_claim": "sub", "username_prefix": "example:"}}, vars["oidc_providers"])
+	require.NotContains(t, vars, "unrelated_secret")
+}
+
+func TestNebiusTofuIgnoresUnrelatedConfigItems(t *testing.T) {
+	cluster := &api.Cluster{Alias: "cluster", NodePools: []*api.NodePool{testNebiusCPUPool()}, ConfigItems: map[string]string{
+		"nebius_project_id":     "project",
+		"nebius_tofu_variables": `{"project_id":"other","custom_variable":"secret"}`,
+	}}
+	vars, err := nebiusTofuVariables(cluster)
+	require.NoError(t, err)
+	require.Equal(t, "project", vars["project_id"])
+	require.NotContains(t, vars, "nebius_tofu_variables")
+	require.NotContains(t, vars, "custom_variable")
+	delete(cluster.ConfigItems, "nebius_project_id")
+	vars, err = nebiusTofuVariables(cluster)
+	require.NoError(t, err)
+	require.NotContains(t, vars, "project_id")
+}
+
+func TestNebiusTofuIndividualConfigItemValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name, key, value, message string
+	}{
+		{"empty project", "nebius_project_id", "", "nebius_project_id"},
+		{"project whitespace", "nebius_project_id", " project", "nebius_project_id"},
+		{"empty cluster name", "nebius_cluster_name", "", "nebius_cluster_name"},
+		{"empty version", "nebius_kubernetes_version", "", "nebius_kubernetes_version"},
+		{"empty subnet", "nebius_subnet_id", "", "nebius_subnet_id"},
+		{"empty cidrs", "nebius_public_endpoint_allowed_cidrs", "", "nebius_public_endpoint_allowed_cidrs"},
+		{"invalid cidr", "nebius_public_endpoint_allowed_cidrs", "192.0.2.1", "nebius_public_endpoint_allowed_cidrs"},
+		{"trailing comma", "nebius_public_endpoint_allowed_cidrs", "192.0.2.0/24,", "nebius_public_endpoint_allowed_cidrs"},
+		{"invalid providers", "nebius_oidc_providers", "{}", "nebius_oidc_providers"},
+		{"null providers", "nebius_oidc_providers", "null", "nebius_oidc_providers"},
+		{"null provider entry", "nebius_oidc_providers", "[null]", "nebius_oidc_providers"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cluster := &api.Cluster{Alias: "cluster", NodePools: []*api.NodePool{testNebiusCPUPool()}, ConfigItems: map[string]string{tc.key: tc.value}}
+			_, err := nebiusTofuVariables(cluster)
+			require.ErrorContains(t, err, tc.message)
+		})
+	}
+	cluster := &api.Cluster{Alias: "cluster", NodePools: []*api.NodePool{testNebiusCPUPool()}, ConfigItems: map[string]string{"nebius_oidc_providers": "[]"}}
+	vars, err := nebiusTofuVariables(cluster)
+	require.NoError(t, err)
+	require.Equal(t, []map[string]any{}, vars["oidc_providers"])
 }
 
 func TestNebiusTofuPoolNamesAreStableKeys(t *testing.T) {
@@ -77,12 +142,7 @@ func TestNebiusTofuVariablesValidateNodePools(t *testing.T) {
 		name, message string
 		change        func(*api.Cluster)
 	}{
-		{"invalid json", "JSON object", func(c *api.Cluster) { c.ConfigItems["nebius_tofu_variables"] = "[]" }},
-		{"null json", "JSON object", func(c *api.Cluster) { c.ConfigItems["nebius_tofu_variables"] = "null" }},
-		{"legacy fixed pools", "gpu_enabled", func(c *api.Cluster) { c.ConfigItems["nebius_tofu_variables"] = `{"gpu_enabled":false}` }},
-		{"manual override", "node_pools", func(c *api.Cluster) { c.ConfigItems["nebius_tofu_variables"] = `{"node_pools":{}}` }},
 		{"invalid cluster name", "cluster_name", func(c *api.Cluster) { c.Alias = "bad/name" }},
-		{"non-string cluster name", "cluster_name", func(c *api.Cluster) { c.ConfigItems["nebius_tofu_variables"] = `{"cluster_name":1}` }},
 		{"empty pools", "at least one", func(c *api.Cluster) { c.NodePools = nil }},
 		{"invalid allow empty", "must be true or false", func(c *api.Cluster) { c.ConfigItems["nebius_allow_empty_node_pools"] = "yes" }},
 		{"nil pool", "must not be null", func(c *api.Cluster) { c.NodePools = []*api.NodePool{nil} }},

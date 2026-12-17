@@ -3,6 +3,7 @@ package provisioner
 import (
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"regexp"
 	"strconv"
 	"strings"
@@ -23,19 +24,54 @@ type nebiusTofuNodePool struct {
 	GPUDriversPreset *string `json:"gpu_drivers_preset"`
 }
 
+// applyNebiusTofuConfigItems maps individual cluster settings to the typed
+// variables expected by the channel module. Unrelated config items may contain
+// secrets and must not be forwarded to OpenTofu.
+func applyNebiusTofuConfigItems(items map[string]string, vars map[string]any) error {
+	for _, field := range []struct{ configItem, variable string }{
+		{"nebius_project_id", "project_id"},
+		{"nebius_cluster_name", "cluster_name"},
+		{"nebius_kubernetes_version", "kubernetes_version"},
+		{"nebius_subnet_id", "subnet_id"},
+	} {
+		if value, ok := items[field.configItem]; ok {
+			if value == "" || strings.TrimSpace(value) != value {
+				return fmt.Errorf("%s must be nonempty and have no surrounding whitespace", field.configItem)
+			}
+			vars[field.variable] = value
+		}
+	}
+	if raw, ok := items["nebius_public_endpoint_allowed_cidrs"]; ok {
+		cidrs := strings.Split(raw, ",")
+		for i, cidr := range cidrs {
+			cidrs[i] = strings.TrimSpace(cidr)
+			if _, err := netip.ParsePrefix(cidrs[i]); err != nil {
+				return fmt.Errorf("nebius_public_endpoint_allowed_cidrs must be a nonempty comma-separated list of valid CIDRs: %w", err)
+			}
+		}
+		vars["public_endpoint_allowed_cidrs"] = cidrs
+	}
+	if raw, ok := items["nebius_oidc_providers"]; ok {
+		var providers []map[string]any
+		if err := json.Unmarshal([]byte(raw), &providers); err != nil || providers == nil {
+			return fmt.Errorf("nebius_oidc_providers must be a JSON array of objects")
+		}
+		for _, provider := range providers {
+			if provider == nil {
+				return fmt.Errorf("nebius_oidc_providers must be a JSON array of objects")
+			}
+		}
+		vars["oidc_providers"] = providers
+	}
+	return nil
+}
+
 // nebiusTofuVariables maps only explicitly supported pool fields to OpenTofu.
 // Other inherited config items can contain secrets and must not enter state.
 func nebiusTofuVariables(cluster *api.Cluster) (map[string]any, error) {
 	vars := map[string]any{}
-	if raw := cluster.ConfigItems["nebius_tofu_variables"]; raw != "" {
-		if err := json.Unmarshal([]byte(raw), &vars); err != nil || vars == nil {
-			return nil, fmt.Errorf("nebius_tofu_variables must be a JSON object")
-		}
-	}
-	for _, key := range []string{"node_pools", "cpu_nodes", "cpu_platform", "cpu_preset", "gpu_enabled", "gpu_nodes", "gpu_platform", "gpu_preset", "gpu_drivers_preset", "disk_size_gibibytes"} {
-		if _, ok := vars[key]; ok {
-			return nil, fmt.Errorf("nebius_tofu_variables.%s is no longer supported; configure registry node_pools instead", key)
-		}
+	if err := applyNebiusTofuConfigItems(cluster.ConfigItems, vars); err != nil {
+		return nil, err
 	}
 	if _, ok := vars["cluster_name"]; !ok {
 		vars["cluster_name"] = cluster.Alias
