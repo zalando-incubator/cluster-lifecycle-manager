@@ -102,7 +102,7 @@ if [ "$1" = output ]; then echo '"mk8scluster-created"'; fi
 	t.Setenv("TEST_PROGRESS_GATE", gate)
 	config, err := channel.NewSimpleConfig("main", dir, false)
 	require.NoError(t, err)
-	p := NewNebiusProvisioner(nil, "", nil, creds, false).(*NebiusProvisioner)
+	p := newTofuTestProvisioner(creds)
 	cluster := &api.Cluster{ID: "registry-id", Alias: "test", ConfigItems: map[string]string{"nebius_tofu_state_bucket": "bucket", "nebius_tofu_state_region": "region", "nebius_allow_empty_node_pools": "true"}}
 	adapter := &awsAdapter{config: aws.Config{Credentials: credentials.NewStaticCredentialsProvider("key", "secret", "token")}}
 	lines := make(chan string, 16)

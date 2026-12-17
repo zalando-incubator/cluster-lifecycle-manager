@@ -106,12 +106,12 @@ func (p *NebiusProvisioner) provisionTofu(ctx context.Context, logger *log.Entry
 		logger.Info("Dry run: skipping OpenTofu init and apply")
 		return "", nil
 	}
-	if adapter.config.Credentials == nil {
-		return "", fmt.Errorf("AWS credentials are required for OpenTofu state")
+	if p.tofuStateCredentials == nil {
+		return "", fmt.Errorf("initial AWS credentials are required for OpenTofu state")
 	}
 	key := fmt.Sprintf("clm/nebius/%x/terraform.tfstate", sha256.Sum256([]byte(cluster.ID)))
 	run := func(args ...string) ([]byte, error) {
-		creds, err := adapter.config.Credentials.Retrieve(ctx)
+		creds, err := p.tofuStateCredentials.Retrieve(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("retrieve OpenTofu state credentials: %w", err)
 		}

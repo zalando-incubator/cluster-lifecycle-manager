@@ -15,11 +15,12 @@ import (
 
 // NebiusProvisioner manages Nebius infrastructure and applies cluster manifests.
 type NebiusProvisioner struct {
-	apply           *kubernetesApplyProvisioner
-	setupAWSAdapter func(context.Context, *log.Entry, *api.Cluster) (*awsAdapter, error)
-	credentialsFile string
-	tofuStateBucket string
-	runTofu         func(context.Context, *log.Entry, *awsAdapter, *api.Cluster, channel.Config, map[string]any) (string, error)
+	apply                *kubernetesApplyProvisioner
+	setupAWSAdapter      func(context.Context, *log.Entry, *api.Cluster) (*awsAdapter, error)
+	credentialsFile      string
+	tofuStateBucket      string
+	tofuStateCredentials aws.CredentialsProvider
+	runTofu              func(context.Context, *log.Entry, *awsAdapter, *api.Cluster, channel.Config, map[string]any) (string, error)
 }
 
 // NebiusProvisionerOption configures optional Nebius provisioner settings.
@@ -28,6 +29,11 @@ type NebiusProvisionerOption func(*NebiusProvisioner)
 // WithNebiusTofuStateBucket sets the default state bucket, overridable per cluster.
 func WithNebiusTofuStateBucket(bucket string) NebiusProvisionerOption {
 	return func(p *NebiusProvisioner) { p.tofuStateBucket = bucket }
+}
+
+// WithNebiusTofuStateCredentials sets the initial AWS credentials for the S3 backend.
+func WithNebiusTofuStateCredentials(credentials aws.CredentialsProvider) NebiusProvisionerOption {
+	return func(p *NebiusProvisioner) { p.tofuStateCredentials = credentials }
 }
 
 // NewNebiusProvisioner uses Nebius credentials when available, or the current kubeconfig context otherwise.
