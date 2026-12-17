@@ -18,10 +18,19 @@ import (
 // provisionTofu materializes the channel module in an isolated directory. State
 // uses a pre-existing S3 bucket and S3-native locking.
 func (p *NebiusProvisioner) provisionTofu(ctx context.Context, logger *log.Entry, adapter *awsAdapter, cluster *api.Cluster, config channel.Config, values map[string]any) (string, error) {
-	bucket := cluster.ConfigItems["nebius_tofu_state_bucket"]
+	bucket, overridden := cluster.ConfigItems["nebius_tofu_state_bucket"]
+	if !overridden {
+		bucket = p.tofuStateBucket
+	}
 	region := cluster.ConfigItems["nebius_tofu_state_region"]
-	if bucket == "" || region == "" {
-		return "", fmt.Errorf("nebius_tofu_state_bucket and nebius_tofu_state_region are required")
+	if bucket == "" {
+		if overridden {
+			return "", fmt.Errorf("nebius_tofu_state_bucket config item must not be empty")
+		}
+		return "", fmt.Errorf("OpenTofu state bucket is required: set --tofu-state-bucket or nebius_tofu_state_bucket")
+	}
+	if region == "" {
+		return "", fmt.Errorf("nebius_tofu_state_region is required")
 	}
 	if p.credentialsFile == "" {
 		return "", fmt.Errorf("--nebius-credentials-file is required for OpenTofu-managed clusters")

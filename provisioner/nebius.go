@@ -18,11 +18,20 @@ type NebiusProvisioner struct {
 	apply           *kubernetesApplyProvisioner
 	setupAWSAdapter func(context.Context, *log.Entry, *api.Cluster) (*awsAdapter, error)
 	credentialsFile string
+	tofuStateBucket string
 	runTofu         func(context.Context, *log.Entry, *awsAdapter, *api.Cluster, channel.Config, map[string]any) (string, error)
 }
 
+// NebiusProvisionerOption configures optional Nebius provisioner settings.
+type NebiusProvisionerOption func(*NebiusProvisioner)
+
+// WithNebiusTofuStateBucket sets the default state bucket, overridable per cluster.
+func WithNebiusTofuStateBucket(bucket string) NebiusProvisionerOption {
+	return func(p *NebiusProvisioner) { p.tofuStateBucket = bucket }
+}
+
 // NewNebiusProvisioner uses Nebius credentials when available, or the current kubeconfig context otherwise.
-func NewNebiusProvisioner(secretDecrypter decrypter.Decrypter, assumedRole string, awsConfigOptions []func(*awsconfig.LoadOptions) error, credentialsFile string, dryRun bool) Provisioner {
+func NewNebiusProvisioner(secretDecrypter decrypter.Decrypter, assumedRole string, awsConfigOptions []func(*awsconfig.LoadOptions) error, credentialsFile string, dryRun bool, options ...NebiusProvisionerOption) Provisioner {
 	// setupAWSAdapter appends a per-cluster region; do not share spare capacity
 	// between concurrent provisioning calls or with other provisioners.
 	awsConfigOptions = append([]func(*awsconfig.LoadOptions) error(nil), awsConfigOptions...)
@@ -34,6 +43,9 @@ func NewNebiusProvisioner(secretDecrypter decrypter.Decrypter, assumedRole strin
 		}, secretDecrypter, dryRun),
 		setupAWSAdapter: awsProvisioner.setupAWSAdapter,
 		credentialsFile: credentialsFile,
+	}
+	for _, option := range options {
+		option(p)
 	}
 	p.runTofu = p.provisionTofu
 	return p

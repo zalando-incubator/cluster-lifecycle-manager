@@ -83,6 +83,72 @@ if [ "$1" = output ]; then echo '"mk8scluster-created"'; fi
 	require.Equal(t, "output -json cluster_id", lines[2])
 }
 
+func TestNebiusTofuStateBucketSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name, flagBucket, channelBucket, configBucket, region, wantBucket, wantError string
+		setConfigBucket                                                              bool
+	}{
+		{name: "flag only", flagBucket: "flag-bucket", region: "eu-central-1", wantBucket: "flag-bucket"},
+		{name: "cluster overrides flag", flagBucket: "flag-bucket", configBucket: "cluster-bucket", setConfigBucket: true, region: "eu-central-1", wantBucket: "cluster-bucket"},
+		{name: "cluster only", configBucket: "cluster-bucket", setConfigBucket: true, region: "eu-central-1", wantBucket: "cluster-bucket"},
+		{name: "channel default overrides flag", flagBucket: "flag-bucket", channelBucket: "channel-bucket", region: "eu-central-1", wantBucket: "channel-bucket"},
+		{name: "cluster overrides channel default", flagBucket: "flag-bucket", channelBucket: "channel-bucket", configBucket: "cluster-bucket", setConfigBucket: true, region: "eu-central-1", wantBucket: "cluster-bucket"},
+		{name: "missing bucket", region: "eu-central-1", wantError: "--tofu-state-bucket or nebius_tofu_state_bucket"},
+		{name: "empty cluster override does not fall back", flagBucket: "flag-bucket", setConfigBucket: true, region: "eu-central-1", wantError: "nebius_tofu_state_bucket config item must not be empty"},
+		{name: "missing region", flagBucket: "flag-bucket", wantError: "nebius_tofu_state_region is required"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			module := filepath.Join(dir, "cluster/nebius/tofu")
+			require.NoError(t, os.MkdirAll(module, 0700))
+			require.NoError(t, os.WriteFile(filepath.Join(module, "main.tf"), []byte("# module"), 0600))
+			if tc.channelBucket != "" {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "cluster/config-defaults.yaml"), []byte("nebius_tofu_state_bucket: "+tc.channelBucket+"\n"), 0600))
+			}
+			creds := filepath.Join(dir, "credentials.json")
+			require.NoError(t, os.WriteFile(creds, []byte("{}"), 0600))
+			bin := filepath.Join(dir, "bin")
+			require.NoError(t, os.Mkdir(bin, 0700))
+			script := `#!/bin/sh
+if [ "$1" = init ]; then printf '%s\n' "$@" > "$TEST_TOFU_ARGS"; fi
+if [ "$1" = output ]; then echo '"mk8scluster-created"'; fi
+`
+			require.NoError(t, os.WriteFile(filepath.Join(bin, "tofu"), []byte(script), 0700))
+			t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+			argsFile := filepath.Join(dir, "init-args")
+			t.Setenv("TEST_TOFU_ARGS", argsFile)
+			config, err := channel.NewSimpleConfig("main", dir, false)
+			require.NoError(t, err)
+			p := NewNebiusProvisioner(nil, "", nil, creds, false, WithNebiusTofuStateBucket(tc.flagBucket)).(*NebiusProvisioner)
+			items := map[string]string{"nebius_tofu_state_region": tc.region, "nebius_allow_empty_node_pools": "true"}
+			if tc.setConfigBucket {
+				items["nebius_tofu_state_bucket"] = tc.configBucket
+			}
+			cluster := &api.Cluster{ID: "registry-id", Alias: "test", ConfigItems: items}
+			require.NoError(t, p.apply.prepareConfig(context.Background(), cluster, config, nil, nil))
+			before := make(map[string]string, len(cluster.ConfigItems))
+			for key, value := range cluster.ConfigItems {
+				before[key] = value
+			}
+			adapter := &awsAdapter{config: aws.Config{Credentials: credentials.NewStaticCredentialsProvider("key", "secret", "token")}}
+			id, err := p.provisionTofu(context.Background(), log.NewEntry(log.New()), adapter, cluster, config, nil)
+			require.Equal(t, before, cluster.ConfigItems)
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				_, statErr := os.Stat(argsFile)
+				require.True(t, os.IsNotExist(statErr))
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "mk8scluster-created", id)
+			args, err := os.ReadFile(argsFile)
+			require.NoError(t, err)
+			require.Contains(t, strings.Split(string(args), "\n"), "-backend-config=bucket="+tc.wantBucket)
+			require.Contains(t, strings.Split(string(args), "\n"), "-backend-config=region=eu-central-1")
+		})
+	}
+}
+
 func TestNebiusTofuGeneratedBackendInitializes(t *testing.T) {
 	tofu, err := exec.LookPath("tofu")
 	if err != nil {
