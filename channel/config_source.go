@@ -45,6 +45,12 @@ type Component struct {
 	Manifests []Manifest
 }
 
+// ModuleFile is a file within the channel's OpenTofu root module.
+type ModuleFile struct {
+	Path     string
+	Contents []byte
+}
+
 type Config interface {
 	StackManifest(manifestName string) (Manifest, error)
 	EtcdManifest(manifestName string) (Manifest, error)
@@ -54,5 +60,6 @@ type Config interface {
 	DeletionsManifests() ([]Manifest, error)
 	CFDeletionsManifests() ([]Manifest, error)
 	Components() ([]Component, error)
+	TofuModule() ([]ModuleFile, error)
 	Delete() error
 }

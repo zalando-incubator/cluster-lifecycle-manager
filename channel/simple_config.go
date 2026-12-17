@@ -1,6 +1,8 @@
 package channel
 
 import (
+	"fmt"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -169,6 +171,46 @@ func (c *SimpleConfig) Components() ([]Component, error) {
 		})
 	}
 	return result, nil
+}
+
+// TofuModule returns the provider-specific module tree, without following symlinks.
+func (c *SimpleConfig) TofuModule() ([]ModuleFile, error) {
+	root := filepath.Join(c.baseDir, configRoot, "nebius", "tofu")
+	var files []ModuleFile
+	err := filepath.WalkDir(root, func(name string, entry fs.DirEntry, err error) error {
+		if os.IsNotExist(err) && name == root {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if entry.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("symlink in OpenTofu module: %s", name)
+		}
+		if entry.IsDir() {
+			if entry.Name() == ".terraform" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !entry.Type().IsRegular() {
+			return fmt.Errorf("non-regular file in OpenTofu module: %s", name)
+		}
+		if !strings.HasSuffix(name, ".tf") && !strings.HasSuffix(name, ".tf.json") && entry.Name() != ".terraform.lock.hcl" {
+			return nil
+		}
+		rel, err := filepath.Rel(root, name)
+		if err != nil {
+			return err
+		}
+		contents, err := os.ReadFile(name)
+		if err != nil {
+			return err
+		}
+		files = append(files, ModuleFile{Path: filepath.ToSlash(rel), Contents: contents})
+		return nil
+	})
+	return files, err
 }
 
 func (c *SimpleConfig) Delete() error {

@@ -129,7 +129,7 @@ func main() {
 	rootLogger := log.StandardLogger().WithFields(map[string]any{})
 
 	provisioners := map[api.ProviderID]provisioner.Provisioner{
-		api.ZalandoNebiusProvider: provisioner.NewNebiusProvisioner(secretDecrypter, cfg.AssumedRole, awsConfigOptions, cfg.NebiusCredentialsFile, cfg.DryRun),
+		api.ZalandoNebiusProvider: provisioner.NewNebiusProvisioner(secretDecrypter, cfg.AssumedRole, awsConfigOptions, cfg.NebiusCredentialsFile, cfg.DryRun, provisioner.WithNebiusTofuStateBucket(cfg.TofuStateBucket), provisioner.WithNebiusTofuStateCredentials(awsConfig.Credentials)),
 		api.ZalandoAWSProvider: provisioner.NewZalandoAWSProvisioner(
 			clusterTokenSource,
 			secretDecrypter,

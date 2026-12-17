@@ -313,6 +313,8 @@ func (c *mockConfig) CFDeletionsManifests() ([]channel.Manifest, error) {
 	return c.cfDeletions, nil
 }
 
+func (c *mockConfig) TofuModule() ([]channel.ModuleFile, error) { return nil, nil }
+
 func (c *mockConfig) Components() ([]channel.Component, error) {
 	return nil, errors.New("unsupported: Components")
 }

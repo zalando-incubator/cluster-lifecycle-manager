@@ -219,6 +219,14 @@ func (c *combinedConfig) Components() ([]Component, error) {
 	return result, nil
 }
 
+func (c *combinedConfig) TofuModule() ([]ModuleFile, error) {
+	mainConfig, err := c.mainConfig()
+	if err != nil {
+		return nil, err
+	}
+	return mainConfig.TofuModule()
+}
+
 func (c *combinedConfig) Delete() error {
 	var res error
 
