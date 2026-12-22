@@ -133,8 +133,8 @@ func NewGit(name string, workdir, repositoryURL, sshPrivateKeyFile string) (Conf
 
 	// only parse ~/.ssh/config for SSH sources — an unreadable or malformed
 	// file would otherwise prevent unrelated HTTPS/local-file sources from
-	// starting. A parse failure for an SSH source (e.g. an unsupported
-	// Match directive) falls back to --ssh-private-key-path rather than
+	// starting. A parse failure for an SSH source (e.g. a malformed Include
+	// glob) falls back to --ssh-private-key-path rather than
 	// failing NewGit outright.
 	var sshCfg *ssh_config.Config
 	if isSSHURL(repositoryURL) {
