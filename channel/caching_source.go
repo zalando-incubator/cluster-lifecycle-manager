@@ -2,6 +2,7 @@ package channel
 
 import (
 	"context"
+	"sort"
 	"strings"
 
 	"github.com/sirupsen/logrus"
@@ -30,13 +31,19 @@ func (c *CachingSource) Update(ctx context.Context, logger *logrus.Entry) error 
 }
 
 func (c *CachingSource) Version(channel string, overrides map[string]string) (ConfigVersion, error) {
+	keys := make([]string, 0, len(overrides))
+	for k := range overrides {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
 	cacheKey := strings.Builder{}
 	cacheKey.WriteString(channel)
 	cacheKey.WriteRune('\x00')
-	for k, v := range overrides {
+	for _, k := range keys {
 		cacheKey.WriteString(k)
 		cacheKey.WriteRune('\x00')
-		cacheKey.WriteString(v)
+		cacheKey.WriteString(overrides[k])
 		cacheKey.WriteRune('\x00')
 	}
 
