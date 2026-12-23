@@ -388,15 +388,14 @@ func TestNewGitSkipsSSHConfigForNonSSHSources(t *testing.T) {
 }
 
 // TestNewGitToleratesUnparsableSSHConfig ensures an SSH source doesn't fail
-// to start when ~/.ssh/config contains constructs the ssh_config library
-// can't parse (e.g. a Match directive) — it should fall back to
-// --ssh-private-key-path instead.
+// to start when ~/.ssh/config contains a malformed Include glob — it should
+// fall back to --ssh-private-key-path instead.
 func TestNewGitToleratesUnparsableSSHConfig(t *testing.T) {
 	home := CreateTempDir(t)
 	defer os.RemoveAll(home)
 
 	SetupConfig(t, home, map[string]string{
-		".ssh/config": "Match host ghe-logging.nonexistent.zalan.do\n  IdentityFile ~/.ssh/id_logging\n",
+		".ssh/config": "Include [\n",
 	})
 	t.Setenv("HOME", home)
 
