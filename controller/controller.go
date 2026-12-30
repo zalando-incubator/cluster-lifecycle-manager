@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"time"
 
@@ -32,12 +33,13 @@ var (
 // Options are options which can be used to configure the controller when it is
 // initialized.
 type Options struct {
-	Interval          time.Duration
-	AccountFilter     config.IncludeExcludeFilter
-	Providers         []string
-	DryRun            bool
-	ConcurrentUpdates uint
-	EnvironmentOrder  []string
+	Interval           time.Duration
+	AccountFilter      config.IncludeExcludeFilter
+	ClusterAliasFilter *regexp.Regexp
+	Providers          []string
+	DryRun             bool
+	ConcurrentUpdates  uint
+	EnvironmentOrder   []string
 	// RestartOnChangesAfter asks the node pool update of a ready cluster to
 	// restart when it has been running for at least this long and a newer
 	// cluster version is available. Zero
@@ -66,7 +68,7 @@ func New(
 	channelConfigSourcer channel.ConfigSource,
 	options *Options,
 ) *Controller {
-	clusterList := NewClusterList(options.AccountFilter)
+	clusterList := NewClusterList(options.AccountFilter, options.ClusterAliasFilter)
 	clusterList.SetRestartAfter(options.RestartOnChangesAfter)
 
 	return &Controller{
